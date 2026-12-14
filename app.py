@@ -442,7 +442,7 @@ elif page == "Watchlist":
                 filtered = filtered[filtered["indices"].apply(lambda value: any(x in str(value).split("|") for x in selected_indices))]
             st.caption(f"{len(filtered):,} symbol(s) match the selected sector/index filters.")
             st.dataframe(filtered[["symbol","sector","indices"]].head(100), use_container_width=True, hide_index=True)
-            b1, b2, b3 = st.columns(3)
+            b1, b2 = st.columns(2)
             if b1.button("Import filtered stocks", disabled=filtered.empty, use_container_width=True):
                 with db() as conn:
                     conn.executemany("""INSERT INTO watchlist(symbol,asset_type,sector,indices) VALUES(?,?,?,?)
@@ -457,11 +457,7 @@ elif page == "Watchlist":
                         [(r.symbol,"STOCK",r.sector,r.indices) for r in universe.itertuples(index=False)])
                 st.success(f"Imported all {len(universe):,} NSE stocks.")
                 st.rerun()
-            if b3.button("Clear filters", use_container_width=True):
-                st.session_state["watch_import_sectors"] = []
-                st.session_state["watch_import_indices"] = []
-                st.rerun()
-
+            
     st.divider()
     st.markdown("#### Add an instrument manually")
     with st.form("watch_add", clear_on_submit=True):
