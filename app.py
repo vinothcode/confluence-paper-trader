@@ -282,6 +282,9 @@ elif page == "Paper Trade":
                     else:
                         pick = eligible.iloc[0]
                         st.session_state["paper_symbol"] = str(pick["symbol"])
+                        st.session_state["paper_confluence_symbol"] = str(pick["symbol"])
+                        st.session_state["paper_hedge_underlying"] = str(pick["symbol"])
+                        st.session_state["paper_quantity"] = max(1, int(pick.get("lot_size",1)))
                         st.session_state["paper_side"] = str(pick["side"])
                         st.session_state["paper_entry"] = float(pick["entry"])
                         st.session_state["paper_stop"] = float(pick["stop"])
@@ -365,7 +368,7 @@ elif page == "Paper Trade":
             d,e,f=st.columns(3)
             instrument=d.selectbox("Instrument",["CASH","FUTURES"],index=1,key="paper_instrument")
             expiry=e.text_input("Expiry (optional)",placeholder="YYYY-MM-DD")
-            quantity=f.number_input("Quantity (must match lot size for F&O)",min_value=1,value=1,step=1)
+            quantity=f.number_input("Quantity (must match lot size for F&O)",min_value=1,value=1,step=1,key="paper_quantity")
             g,h,i=st.columns(3)
             entry=g.number_input("Reference entry price",min_value=0.0,value=0.0,step=0.05,key="paper_entry")
             stop=h.number_input("Stop-loss",min_value=0.0,value=0.0,step=0.05,key="paper_stop")
@@ -408,7 +411,7 @@ elif page == "Paper Trade":
         st.caption("Upstox calculates the complete basket margin (including any eligible hedge benefit). Enter the exact instrument key for every leg.")
         with st.form("option_hedge_form",clear_on_submit=True):
             a,b,c=st.columns(3)
-            underlying=a.text_input("Underlying",placeholder="NIFTY / BANKNIFTY / RELIANCE").strip().upper()
+            underlying=a.text_input("Underlying",placeholder="NIFTY / BANKNIFTY / RELIANCE",key="paper_hedge_underlying").strip().upper()
             expiry=b.text_input("Expiry",placeholder="YYYY-MM-DD")
             hedge_name=c.selectbox("Hedge strategy",["Bull Call Spread","Bear Put Spread","Bear Call Spread","Bull Put Spread","Long Straddle","Long Strangle","Iron Condor","Protective Put","Custom Multi-leg"])
             leg_count=st.selectbox("Number of legs",[2,3,4],index=1 if hedge_name in ["Iron Condor","Custom Multi-leg"] else 0)
