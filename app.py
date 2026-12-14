@@ -81,6 +81,8 @@ def init_db() -> None:
             "strategy_name": "TEXT",
             "hedge_group": "TEXT",
             "option_type": "TEXT",
+            "instrument_key": "TEXT",
+            "product_code": "TEXT",
         }.items():
             if column not in existing:
                 conn.execute(f"ALTER TABLE positions ADD COLUMN {column} {definition}")
