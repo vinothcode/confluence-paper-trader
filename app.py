@@ -267,22 +267,39 @@ elif page == "Historical Backtest":
         ].copy()
         eligible["label"] = eligible["trading_symbol"].astype(str).str.upper()
         eligible = eligible.drop_duplicates("label").sort_values("label")
-        x1,x2,x3 = st.columns([2,1,1])
-        chosen = x1.selectbox("Stock / index",eligible["label"].tolist(),key="bt_symbol")
-        days = x2.selectbox("Historical period (days)",[30,45,60],index=2,key="bt_days")
-        rr = x3.selectbox("Reward / risk", [1.5,2.0,2.5,3.0],index=1,key="bt_rr")
+        with db() as conn:
+            watch = pd.read_sql_query("SELECT symbol, asset_type FROM watchlist ORDER BY symbol", conn)
+        watch["symbol"] = watch["symbol"].astype(str).str.upper()
+        watch_symbols = set(watch["symbol"])
+        watch_universe = eligible[eligible["label"].isin(watch_symbols)].copy()
+        c0,c1,c2,c3 = st.columns([1.5,1,1,1])
+        scope = c0.radio("Backtest universe", ["One stock / index","All stocks in Watchlist"], horizontal=False, key="bt_scope")
+        days = c1.selectbox("Historical period (days)",[30,45,60],index=2,key="bt_days")
+        rr = c2.selectbox("Reward / risk", [1.5,2.0,2.5,3.0],index=1,key="bt_rr")
+        initial_equity = c3.number_input("Starting equity (₹)",min_value=10000.0,value=1000000.0,step=50000.0,key="bt_initial_equity")
+        if scope == "One stock / index":
+            chosen = st.selectbox("Stock / index",eligible["label"].tolist(),key="bt_symbol")
+            selected_universe = eligible[eligible["label"]==chosen].copy()
+        else:
+            selected_universe = watch_universe
+            st.caption(f"Watchlist universe: {len(watch_symbols)} saved symbols; {len(selected_universe)} matched to the current Upstox instrument master.")
+            missing = sorted(watch_symbols-set(selected_universe["label"]))
+            if missing:
+                st.warning(f"{len(missing)} watchlist symbol(s) could not be mapped to an NSE equity/index instrument and will be skipped: {', '.join(missing[:20])}" + (" ..." if len(missing)>20 else ""))
         modules = st.multiselect("Modules to test",["Intraday","Swing","Option Hedging"],default=["Intraday","Swing","Option Hedging"],key="bt_modules")
-        st.info("Intraday and Swing are simulated from 30-minute underlying candles. Option Hedging produces underlying directional candidates only: historical option premiums, Greeks and multi-leg payoff data are not available in this replay.")
-        if st.button("Run historical replay",type="primary",use_container_width=True,key="run_historical_replay"):
-            match = eligible[eligible["label"]==chosen]
-            ikey = str(match.iloc[0]["instrument_key"])
+        trade_allocation = st.number_input("Capital allocated per simulated trade (₹)",min_value=1000.0,value=100000.0,step=10000.0,key="bt_trade_allocation")
+        st.info("Intraday and Swing are simulated from 30-minute underlying candles. Equity value converts each trade's percentage return into cash P&L using the fixed per-trade allocation above. Option Hedging produces underlying directional candidates only; option premiums, Greeks and multi-leg payoff are not simulated.")
+        if scope == "All stocks in Watchlist" and selected_universe.empty:
+            st.error("No saved watchlist symbols matched the Upstox instrument master. Import stocks into Watchlist first.")
+        if st.button("Run historical replay",type="primary",use_container_width=True,key="run_historical_replay",disabled=(selected_universe.empty or not modules)):
             all_trades=[]; signal_frames=[]; summaries=[]
-            bar = st.progress(0.0,text="Loading historical candles...")
-            for n,module in enumerate(modules,1):
+            jobs=[(row.label,str(row.instrument_key),module) for row in selected_universe.itertuples(index=False) for module in modules]
+            bar = st.progress(0.0,text="Loading historical candles for the selected universe...")
+            for n,(symbol,ikey,module) in enumerate(jobs,1):
                 try:
-                    result = replay(ikey,chosen,module,int(days),float(rr))
+                    result = replay(ikey,symbol,module,int(days),float(rr))
                     if "error" in result:
-                        summaries.append({"module":module,"error":result["error"]})
+                        summaries.append({"symbol":symbol,"module":module,"error":result["error"]})
                     else:
                         t = result["trades"]
                         if not t.empty:
@@ -290,21 +307,27 @@ elif page == "Historical Backtest":
                         if not result["signals"].empty:
                             signal_frames.append(result["signals"])
                         m = metrics(t)
-                        summaries.append({"module":module,"bars":result["bars"],"trades":m["count"],
+                        summaries.append({"symbol":symbol,"module":module,"bars":result["bars"],"trades":m["count"],
                             "win_rate_%":round(m["win_rate"],2),"net_points":round(m["net_points"],2),
                             "profit_factor":round(m["profit_factor"],2) if pd.notna(m["profit_factor"]) else 0,
                             "max_drawdown_points":round(m["max_drawdown"],2),
                             "data_start":result["data_start"],"data_end":result["data_end"],"note":result["note"]})
                 except Exception as exc:
-                    summaries.append({"module":module,"error":str(exc)[:250]})
-                bar.progress(n/max(len(modules),1),text=f"Completed {module} ({n}/{len(modules)})")
+                    summaries.append({"symbol":symbol,"module":module,"error":str(exc)[:250]})
+                bar.progress(n/max(len(jobs),1),text=f"Completed {symbol} · {module} ({n}/{len(jobs)})")
             bar.empty()
             summary_df=pd.DataFrame(summaries)
             trades_df=pd.concat(all_trades,ignore_index=True) if all_trades else pd.DataFrame()
             signals_df=pd.concat(signal_frames,ignore_index=True) if signal_frames else pd.DataFrame()
+            if not trades_df.empty:
+                trades_df["cash_pnl"] = trades_df["return_pct"].astype(float) * float(trade_allocation) / 100.0
+                trades_df["capital_allocation"] = float(trade_allocation)
+                trades_df = trades_df.sort_values(["exit_time","symbol","module"]).reset_index(drop=True)
+                trades_df["equity_value"] = float(initial_equity) + trades_df["cash_pnl"].cumsum()
             st.session_state["bt_summary"]=summary_df
             st.session_state["bt_trades"]=trades_df
             st.session_state["bt_signals"]=signals_df
+            st.session_state["bt_equity_settings"]={"initial":float(initial_equity),"allocation":float(trade_allocation)}
             # Persist completed outcomes as ML research labels; no synthetic option P&L is stored.
             with db() as conn:
                 conn.execute("""CREATE TABLE IF NOT EXISTS historical_ml_journal (
@@ -329,17 +352,27 @@ elif page == "Historical Backtest":
         summary_df=st.session_state.get("bt_summary",pd.DataFrame())
         trades_df=st.session_state.get("bt_trades",pd.DataFrame())
         signals_df=st.session_state.get("bt_signals",pd.DataFrame())
+        equity_settings=st.session_state.get("bt_equity_settings",{"initial":float(initial_equity),"allocation":float(trade_allocation)})
         if not summary_df.empty:
-            st.markdown("#### Module performance")
+            st.markdown("#### Backtest results by stock and module")
             st.dataframe(summary_df,use_container_width=True,hide_index=True)
+            st.download_button("Download stock-wise summary CSV",summary_df.to_csv(index=False).encode("utf-8"),"historical_backtest_summary.csv","text/csv")
         if not trades_df.empty:
+            st.markdown("#### Portfolio equity curve")
+            last_equity=float(trades_df["equity_value"].iloc[-1])
+            total_cash_pnl=last_equity-float(equity_settings["initial"])
+            k1,k2,k3=st.columns(3)
+            k1.metric("Ending equity",fmt_money(last_equity),delta=fmt_money(total_cash_pnl))
+            k2.metric("Net simulated cash P&L",fmt_money(total_cash_pnl))
+            k3.metric("Completed trades",f"{len(trades_df):,}")
+            curve=pd.concat([pd.DataFrame([{"exit_time":str(trades_df.iloc[0]["entry_time"]),"equity_value":float(equity_settings["initial"]),"symbol":"Starting equity"}]),trades_df[["exit_time","equity_value","symbol"]]],ignore_index=True)
+            fig=px.line(curve,x="exit_time",y="equity_value",title="Portfolio equity value (₹)",hover_data=["symbol"])
+            fig.update_traces(line=dict(width=3))
+            fig.update_layout(yaxis_title="Equity value (₹)",xaxis_title="Trade exit time",hovermode="x unified")
+            st.plotly_chart(fig,use_container_width=True)
             st.markdown("#### Historical simulated trades")
             st.dataframe(trades_df,use_container_width=True,hide_index=True)
             st.download_button("Download historical trade results CSV",trades_df.to_csv(index=False).encode("utf-8"),"historical_backtest_trades.csv","text/csv")
-            curve=trades_df.sort_values("exit_time").copy()
-            curve["cumulative_points"]=curve.groupby("module")["pnl_points"].cumsum()
-            fig=px.line(curve,x="exit_time",y="cumulative_points",color="module",title="Cumulative simulated P&L (points)")
-            st.plotly_chart(fig,use_container_width=True)
             st.success(f"Recorded {len(trades_df)} completed historical trade outcomes in the ML research journal.")
         else:
             st.info("No completed Intraday/Swing trades were generated in this replay.")
@@ -350,7 +383,8 @@ elif page == "Historical Backtest":
         with db() as conn:
             journal_count=conn.execute("SELECT COUNT(*) FROM historical_ml_journal").fetchone()[0] if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='historical_ml_journal'").fetchone() else 0
         st.caption(f"Completed historical outcomes stored for future ML research: {journal_count}. SQLite persistence depends on the hosting environment; use managed persistent storage for long-term retention.")
-    st.warning("Backtest assumptions: entries at the next 30-minute candle open; stop is checked before target if both occur in one candle; transaction costs, slippage, market impact and futures rollover are not included. This is a baseline replay, not a validated profitability claim.")
+    st.warning("Backtest assumptions: entries at the next 30-minute candle open; stop is checked before target if both occur in one candle; transaction costs, slippage, market impact and futures rollover are not included. Equity curve applies a fixed cash allocation to each completed trade's percentage return, processes exits chronologically, and does not reserve capital for overlapping trades; treat it as a comparative research curve, not a live portfolio simulation.")
+
 
 
 elif page == "Paper Trade":
