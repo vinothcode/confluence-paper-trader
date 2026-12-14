@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pandas as pd
 import plotly.express as px
+import requests
 import streamlit as st
 
 APP_DIR = Path(__file__).resolve().parent
@@ -119,6 +120,50 @@ def signed_pnl(row: pd.Series, price: float | None = None) -> float:
 
 def fmt_money(value: float) -> str:
     return f"₹{value:,.2f}"
+
+def upstox_margin(instruments):
+    token = os.getenv('UPSTOX_ACCESS_TOKEN', '')
+    try:
+        token = st.secrets.get('UPSTOX_ACCESS_TOKEN', token) or token
+    except Exception:
+        pass
+    if not token:
+        raise RuntimeError('Configure UPSTOX_ACCESS_TOKEN in Streamlit Secrets or .env.')
+    if not instruments or len(instruments) > 20:
+        raise ValueError('Upstox margin API accepts 1 to 20 instruments per request.')
+    keys = [item['instrument_key'] for item in instruments]
+    if len(keys) != len(set(keys)):
+        raise ValueError('Duplicate instrument keys are not allowed in one Upstox margin request.')
+    response = requests.post('https://api.upstox.com/v2/charges/margin',
+        headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'Content-Type': 'application/json'},
+        json={'instruments': instruments}, timeout=20)
+    try:
+        body = response.json()
+    except ValueError:
+        body = {'message': response.text[:400]}
+    if response.status_code != 200 or body.get('status') != 'success':
+        raise RuntimeError('Upstox margin API error: ' + str(body))
+    data = body.get('data') or {}
+    return {'required_margin': float(data.get('required_margin') or 0),
+            'final_margin': float(data.get('final_margin') or data.get('required_margin') or 0),
+            'raw': body}
+
+def allocation_value(trade_type):
+    defaults = {'Intraday': 250000, 'Swing': 250000, 'Option Hedging': 500000}
+    key = 'allocation_' + trade_type.lower().replace(' ', '_')
+    return float(setting(key, str(defaults[trade_type])))
+
+def margin_reserved(trade_type):
+    with db() as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS margin_reservations (group_id TEXT PRIMARY KEY, trade_type TEXT, margin REAL, created_at TEXT)')
+        rows = conn.execute('''SELECT r.margin FROM margin_reservations r WHERE r.trade_type=? AND EXISTS (SELECT 1 FROM positions p WHERE p.hedge_group=r.group_id AND p.status='OPEN')''', (trade_type,)).fetchall()
+    return sum(float(row['margin'] or 0) for row in rows)
+
+def margin_allowed(trade_type, required):
+    allocation = allocation_value(trade_type)
+    used = margin_reserved(trade_type)
+    remaining = max(0, allocation - used)
+    return required <= remaining, allocation, used, remaining
 
 
 init_db()
@@ -434,6 +479,18 @@ elif page == "Settings":
         set_setting("starting_capital", str(new_capital))
         st.success("Starting capital saved.")
         st.rerun()
+    st.divider()
+    st.markdown("#### Virtual margin allocation by trade type")
+    st.caption("Set separate virtual margin budgets. New paper trades are accepted only when the Upstox margin estimate fits the remaining allocation.")
+    for trade_label, setting_key, default_alloc in [("Intraday","allocation_intraday",250000),("Swing","allocation_swing",250000),("Option Hedging","allocation_option_hedging",500000)]:
+        current_alloc = float(setting(setting_key, str(default_alloc)))
+        alloc = st.number_input(trade_label + " allocation (₹)", min_value=0.0, value=current_alloc, step=10000.0, key="ui_" + setting_key)
+        used = margin_reserved(trade_label)
+        st.caption("Reserved: " + fmt_money(used) + " | Remaining: " + fmt_money(max(0, alloc-used)))
+        if st.button("Save " + trade_label + " allocation", key="save_" + setting_key):
+            set_setting(setting_key, str(alloc))
+            st.success(trade_label + " allocation saved.")
+            st.rerun()
     st.divider()
     st.markdown("#### Market-data connection")
     token_present = bool(os.getenv("UPSTOX_ACCESS_TOKEN") or st.secrets.get("UPSTOX_ACCESS_TOKEN", ""))
