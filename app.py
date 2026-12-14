@@ -256,6 +256,52 @@ elif page == "Paper Trade":
     st.subheader("Create trade")
     st.warning("Paper only. Upstox is used only to estimate margin; no broker orders are placed.")
     trade_type = st.radio("Trade option", ["Intraday", "Swing", "Option Hedging"], horizontal=True)
+    with st.expander("Pre-trade confluence analysis (shared by all three modules)", expanded=True):
+        st.caption("Enter the equity/index underlying. The analysis uses the cached three-year daily history and refreshes missing candles from Upstox V3.")
+        ca, cb = st.columns([3,1])
+        confluence_symbol = ca.text_input("Underlying symbol for confluence check",placeholder="RELIANCE / NIFTY / BANKNIFTY",key="paper_confluence_symbol").strip().upper()
+        run_confluence = cb.button("Analyse setup",type="primary",use_container_width=True)
+        if run_confluence:
+            try:
+                from history_store import load_history
+                from confluence_engine import analyse_confluence
+                im = instrument_master()
+                candidates = im[
+                    (im["segment"].astype(str).isin(["NSE_EQ","NSE_INDEX"])) &
+                    (im["instrument_type"].astype(str).str.upper().isin(["EQ","INDEX"])) &
+                    (im["trading_symbol"].astype(str).str.upper()==confluence_symbol)
+                ]
+                if candidates.empty:
+                    st.error("Symbol not found in the NSE equity/index instrument master.")
+                else:
+                    ikey=str(candidates.iloc[0]["instrument_key"])
+                    with st.spinner("Loading and analysing three-year daily history..."):
+                        hist=load_history(ikey,"1day",years=3,refresh=True)
+                        cv=analyse_confluence(hist)
+                    if "error" in cv:
+                        st.warning(cv["error"])
+                    else:
+                        st.session_state["paper_confluence_result"]={"symbol":confluence_symbol,"analysis":cv}
+            except Exception as exc:
+                st.error("Confluence analysis failed: "+str(exc))
+        cv_state=st.session_state.get("paper_confluence_result")
+        if cv_state:
+            cv=cv_state["analysis"]
+            st.markdown("**Latest analysis: "+cv_state["symbol"]+"**")
+            q1,q2,q3,q4=st.columns(4)
+            q1.metric("Structure direction",cv["direction"])
+            q2.metric("Confluence score",str(cv["confluence_score"])+"/100")
+            q3.metric("BOS",cv["bos"])
+            q4.metric("Liquidity sweep",cv["liquidity_sweep"])
+            q5,q6,q7=st.columns(3)
+            q5.metric("Elliott context",cv["elliott_context"])
+            q6.metric("Harmonic patterns",", ".join(p["pattern"] for p in cv["harmonic_patterns"]) or "None")
+            q7.metric("ATR (daily)",fmt_money(cv["atr"]))
+            if cv["nearest_demand"]:
+                st.info("Nearest demand: "+f'{cv["nearest_demand"]["low"]:.2f} – {cv["nearest_demand"]["high"]:.2f}'+(" · Fresh" if cv["nearest_demand"]["fresh"] else " · Retested"))
+            if cv["nearest_supply"]:
+                st.warning("Nearest supply: "+f'{cv["nearest_supply"]["low"]:.2f} – {cv["nearest_supply"]["high"]:.2f}'+(" · Fresh" if cv["nearest_supply"]["fresh"] else " · Retested"))
+            st.caption(cv["note"])
     if trade_type in ("Intraday", "Swing"):
         with st.form("paper_order", clear_on_submit=True):
             a,b,c=st.columns(3)
