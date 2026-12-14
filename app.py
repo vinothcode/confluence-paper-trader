@@ -116,7 +116,7 @@ with st.sidebar:
     st.header("Workspace")
     page = st.radio(
         "Navigation",
-        ["Overview", "Paper Trade", "Open Positions", "Trade History", "Watchlist", "Analysis Lab", "Settings"],
+        ["Overview", "Paper Trade", "Open Positions", "Trade History", "Watchlist", "Analysis Lab", "Auto Paper Trading", "Settings"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -287,6 +287,83 @@ elif page == "Analysis Lab":
     - Confluence: transparent score breakdown and conflicting evidence
     """)
     st.caption("Market-data integration is the next implementation stage. Paper orders remain manual-reference simulations until then.")
+
+elif page == "Auto Paper Trading":
+    st.subheader("Automated paper execution")
+    st.warning("PAPER ONLY — this module never sends orders to Upstox. The current repository does not yet contain the v3.5.9 signal engines, so signals must be entered here until those modules are added.")
+    st.caption("This page sizes and opens virtual positions from a validated signal, then checks stop-loss/target whenever you refresh a mark price.")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        risk_pct = st.number_input("Risk per trade (%)", min_value=0.1, max_value=2.0, value=0.5, step=0.1)
+    with c2:
+        max_position_pct = st.number_input("Maximum position value (%)", min_value=1.0, max_value=30.0, value=10.0, step=1.0)
+    with c3:
+        min_score = st.number_input("Minimum confluence score", min_value=0.0, max_value=100.0, value=65.0, step=5.0)
+    st.markdown("#### Signal intake")
+    with st.form("auto_signal_form", clear_on_submit=True):
+        a, b, c = st.columns(3)
+        sig_symbol = a.text_input("Symbol", placeholder="RELIANCE / NIFTY").strip().upper()
+        sig_side = b.selectbox("Direction", ["BULLISH", "BEARISH"])
+        sig_score = c.number_input("Confluence score", min_value=0.0, max_value=100.0, value=70.0, step=1.0)
+        d, e, f = st.columns(3)
+        sig_entry = d.number_input("Entry price", min_value=0.0, value=0.0, step=0.05)
+        sig_sl = e.number_input("Stop-loss", min_value=0.0, value=0.0, step=0.05)
+        sig_tp = f.number_input("Target", min_value=0.0, value=0.0, step=0.05)
+        sig_qty_mult = st.number_input("Contract / lot multiplier", min_value=1, value=1, step=1)
+        process_signal = st.form_submit_button("Validate and open paper position", type="primary", use_container_width=True)
+    if process_signal:
+        valid = bool(sig_symbol and sig_entry > 0 and sig_sl > 0 and sig_tp > 0)
+        valid = valid and ((sig_side == "BULLISH" and sig_sl < sig_entry < sig_tp) or (sig_side == "BEARISH" and sig_tp < sig_entry < sig_sl))
+        if not valid:
+            st.error("Invalid signal. Check symbol and ensure bullish: SL < entry < target, bearish: target < entry < SL.")
+        elif sig_score < min_score:
+            st.info(f"Signal rejected: score {sig_score:.1f} is below the configured threshold {min_score:.1f}.")
+        else:
+            risk_cash = capital * risk_pct / 100.0
+            qty_by_risk = risk_cash / (abs(sig_entry - sig_sl) * sig_qty_mult)
+            qty_by_cap = (capital * max_position_pct / 100.0) / (sig_entry * sig_qty_mult)
+            qty = int(max(0, min(qty_by_risk, qty_by_cap)))
+            if qty < 1:
+                st.error("Calculated quantity is below one unit. Increase virtual capital or adjust risk/levels.")
+            else:
+                with db() as conn:
+                    duplicate = conn.execute("SELECT id FROM positions WHERE symbol=? AND status='OPEN'", (sig_symbol,)).fetchone()
+                    if duplicate:
+                        st.error(f"{sig_symbol} already has an open paper position. Close it before opening another.")
+                    else:
+                        now = datetime.now(timezone.utc).isoformat()
+                        conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,quantity,
+                        entry_price,mark_price,stop_loss,target,notes) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        (now,sig_symbol,"EQUITY" if sig_symbol not in {"NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY"} else "INDEX",
+                         "LONG" if sig_side=="BULLISH" else "SHORT","CASH",qty,sig_entry,sig_entry,sig_sl,sig_tp,
+                         f"Auto paper signal | score={sig_score:.1f} | multiplier={sig_qty_mult}"))
+                st.success(f"Opened simulated {sig_side} position: {qty} units of {sig_symbol}.")
+                st.rerun()
+    st.markdown("#### Auto-exit monitor")
+    active = load_positions("OPEN")
+    if active.empty:
+        st.info("No open positions to monitor.")
+    else:
+        st.dataframe(active[["id","symbol","side","quantity","entry_price","mark_price","stop_loss","target"]], use_container_width=True, hide_index=True)
+        for _, pos in active.iterrows():
+            with st.form(f"auto_mark_{int(pos['id'])}"):
+                q1, q2 = st.columns([2,1])
+                mark = q1.number_input(f"Latest reference price · {pos['symbol']}", min_value=0.0,
+                    value=float(pos["mark_price"]), step=0.05, key=f"auto_mark_val_{pos['id']}")
+                submit_mark = q2.form_submit_button("Update & check exits")
+                if submit_mark and mark > 0:
+                    stop_hit = pos["stop_loss"] is not None and ((pos["side"]=="LONG" and mark<=float(pos["stop_loss"])) or (pos["side"]=="SHORT" and mark>=float(pos["stop_loss"])))
+                    target_hit = pos["target"] is not None and ((pos["side"]=="LONG" and mark>=float(pos["target"])) or (pos["side"]=="SHORT" and mark<=float(pos["target"])))
+                    with db() as conn:
+                        if stop_hit or target_hit:
+                            conn.execute("UPDATE positions SET mark_price=?,status='CLOSED',exit_price=?,closed_at=? WHERE id=?",
+                                (mark,mark,datetime.now(timezone.utc).isoformat(),int(pos["id"])))
+                        else:
+                            conn.execute("UPDATE positions SET mark_price=? WHERE id=?",(mark,int(pos["id"])))
+                    if stop_hit: st.error(f"{pos['symbol']}: simulated stop-loss exit triggered.")
+                    elif target_hit: st.success(f"{pos['symbol']}: simulated target exit triggered.")
+                    st.rerun()
+    st.caption("This is not continuous background monitoring. Refresh/check marks during your session; for unattended automation, a persistent worker and reliable market-data feed are still required.")
 
 elif page == "Settings":
     st.subheader("Paper portfolio settings")
