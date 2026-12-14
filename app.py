@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pandas as pd
 import plotly.express as px
@@ -71,6 +72,18 @@ def init_db() -> None:
             asset_type TEXT NOT NULL
         )""")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('starting_capital','1000000')")
+
+        # Safe additive migrations for existing SQLite installations.
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(positions)").fetchall()}
+        for column, definition in {
+            "trade_type": "TEXT DEFAULT 'Intraday'",
+            "strategy_name": "TEXT",
+            "hedge_group": "TEXT",
+            "option_type": "TEXT",
+        }.items():
+            if column not in existing:
+                conn.execute(f"ALTER TABLE positions ADD COLUMN {column} {definition}")
+
 
 
 def setting(key: str, default: str) -> str:
@@ -171,38 +184,87 @@ if page == "Overview":
     else:
         st.dataframe(positions_all.head(8), use_container_width=True, hide_index=True)
 
+
 elif page == "Paper Trade":
-    st.subheader("Create simulated order")
-    st.warning("Paper fills use the reference price you enter. They are not exchange-confirmed fills.")
-    with st.form("paper_order", clear_on_submit=True):
-        a, b, c = st.columns(3)
-        symbol = a.text_input("Symbol", placeholder="e.g. RELIANCE / NIFTY").strip().upper()
-        asset_type = b.selectbox("Asset type", ["EQUITY", "INDEX", "FUTURE", "OPTION"])
-        side = c.selectbox("Side", ["LONG", "SHORT"])
-        d, e, f = st.columns(3)
-        instrument = d.selectbox("Instrument", ["CASH", "FUTURES", "CALL (CE)", "PUT (PE)"])
-        expiry = e.text_input("Expiry (optional)", placeholder="YYYY-MM-DD")
-        strike = f.number_input("Strike (options)", min_value=0.0, step=50.0)
-        g, h, i = st.columns(3)
-        quantity = g.number_input("Quantity / units", min_value=1, value=1, step=1)
-        entry = h.number_input("Reference entry price", min_value=0.0, value=0.0, step=0.05, format="%.2f")
-        stop = i.number_input("Stop-loss (optional)", min_value=0.0, value=0.0, step=0.05, format="%.2f")
-        j, k = st.columns(2)
-        target = j.number_input("Target (optional)", min_value=0.0, value=0.0, step=0.05, format="%.2f")
-        notes = k.text_input("Setup notes", placeholder="SMC / Elliott / MTF rationale")
-        submitted = st.form_submit_button("Create paper position", type="primary", use_container_width=True)
-        if submitted:
-            if not symbol or entry <= 0:
-                st.error("Enter a symbol and a positive reference entry price.")
-            else:
-                now = datetime.now(timezone.utc).isoformat()
-                with db() as conn:
-                    conn.execute("""
-                    INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,strike,quantity,entry_price,mark_price,stop_loss,target,notes)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                    """, (now,symbol,asset_type,side,instrument,expiry or None,strike or None,int(quantity),float(entry),float(entry),stop or None,target or None,notes))
-                st.success(f"Paper position created for {symbol}.")
-                st.rerun()
+    st.subheader("Create trade")
+    st.warning("All orders are virtual paper trades. Option hedge legs are recorded as a linked group; exchange margin and maximum-loss calculations are not modelled.")
+    trade_type = st.radio("Trade option", ["Intraday", "Swing", "Option Hedging"], horizontal=True)
+    if trade_type in ("Intraday", "Swing"):
+        st.caption("Intraday trades are intended to close within the session. Swing trades may be held across sessions and carry overnight/gap risk.")
+        with st.form("paper_order", clear_on_submit=True):
+            a,b,c=st.columns(3)
+            symbol=a.text_input("Symbol",placeholder="RELIANCE / NIFTY").strip().upper()
+            asset_type=b.selectbox("Asset type",["EQUITY","INDEX","FUTURE"])
+            side=c.selectbox("Side",["LONG","SHORT"])
+            d,e,f=st.columns(3)
+            instrument=d.selectbox("Instrument",["CASH","FUTURES"])
+            expiry=e.text_input("Expiry (optional)",placeholder="YYYY-MM-DD")
+            quantity=f.number_input("Quantity / units",min_value=1,value=1,step=1)
+            g,h,i=st.columns(3)
+            entry=g.number_input("Reference entry price",min_value=0.0,value=0.0,step=0.05,format="%.2f")
+            stop=h.number_input("Stop-loss",min_value=0.0,value=0.0,step=0.05,format="%.2f")
+            target=i.number_input("Target",min_value=0.0,value=0.0,step=0.05,format="%.2f")
+            notes=st.text_input("Setup notes",placeholder="SMC / Elliott / MTF rationale")
+            submitted=st.form_submit_button("Create paper position",type="primary",use_container_width=True)
+            if submitted:
+                if not symbol or entry<=0:
+                    st.error("Enter a symbol and a positive entry price.")
+                elif stop>0 and ((side=="LONG" and stop>=entry) or (side=="SHORT" and stop<=entry)):
+                    st.error("Stop-loss must be below entry for LONG and above entry for SHORT.")
+                elif target>0 and ((side=="LONG" and target<=entry) or (side=="SHORT" and target>=entry)):
+                    st.error("Target must be above entry for LONG and below entry for SHORT.")
+                else:
+                    now=datetime.now(timezone.utc).isoformat()
+                    with db() as conn:
+                        conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,quantity,
+                        entry_price,mark_price,stop_loss,target,notes,trade_type)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (now,symbol,asset_type,side,instrument,expiry or None,int(quantity),float(entry),float(entry),
+                         stop or None,target or None,notes,trade_type))
+                    st.success(f"{trade_type} paper position created for {symbol}.")
+                    st.rerun()
+    else:
+        st.markdown("#### Multi-leg option hedge")
+        st.caption("Create a linked 2–4 leg virtual options strategy. Use the same underlying and expiry for all legs. Enter option premium prices, not the underlying spot price.")
+        with st.form("option_hedge_form",clear_on_submit=True):
+            a,b,c=st.columns(3)
+            underlying=a.text_input("Underlying",placeholder="NIFTY / BANKNIFTY / RELIANCE").strip().upper()
+            expiry=b.text_input("Expiry",placeholder="YYYY-MM-DD")
+            hedge_name=c.selectbox("Hedge strategy",["Bull Call Spread","Bear Put Spread","Bear Call Spread","Bull Put Spread","Long Straddle","Long Strangle","Iron Condor","Protective Put","Custom Multi-leg"])
+            leg_count=st.selectbox("Number of legs",[2,3,4],index=1 if hedge_name in ["Iron Condor","Custom Multi-leg"] else 0)
+            st.markdown("**Enter each option leg**")
+            legs=[]
+            for idx in range(int(leg_count)):
+                st.markdown(f"Leg {idx+1}")
+                x1,x2,x3,x4,x5=st.columns(5)
+                leg_side=x1.selectbox("Position",["BUY","SELL"],key=f"hedge_side_{idx}")
+                right=x2.selectbox("Option",["CE","PE"],key=f"hedge_right_{idx}")
+                strike_val=x3.number_input("Strike",min_value=0.0,step=50.0,key=f"hedge_strike_{idx}")
+                premium=x4.number_input("Premium",min_value=0.0,step=0.05,key=f"hedge_premium_{idx}")
+                lots=x5.number_input("Lots",min_value=1,value=1,step=1,key=f"hedge_lots_{idx}")
+                legs.append((leg_side,right,strike_val,premium,int(lots)))
+            lot_size=st.number_input("Units per lot (enter the correct exchange lot size)",min_value=1,value=1,step=1)
+            hedge_notes=st.text_input("Hedge notes",placeholder="Reason, expected range, adjustment plan")
+            create_hedge=st.form_submit_button("Create linked hedge legs",type="primary",use_container_width=True)
+            if create_hedge:
+                if not underlying or not expiry or any(x[2]<=0 or x[3]<=0 for x in legs):
+                    st.error("Enter underlying, expiry, positive strikes and premiums for every leg.")
+                else:
+                    group_id=uuid4().hex[:12]
+                    now=datetime.now(timezone.utc).isoformat()
+                    with db() as conn:
+                        for leg_side,right,strike_val,premium,lots in legs:
+                            conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,strike,quantity,
+                            entry_price,mark_price,notes,trade_type,strategy_name,hedge_group,option_type)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (now,underlying,"OPTION","LONG" if leg_side=="BUY" else "SHORT",
+                             "CALL (CE)" if right=="CE" else "PUT (PE)",expiry,float(strike_val),
+                             int(lots*lot_size),float(premium),float(premium),
+                             f"{hedge_notes} | {hedge_name} | {leg_side} {right}", "Option Hedging",
+                             hedge_name,group_id,right))
+                    st.success(f"Created {hedge_name} as linked paper hedge {group_id} with {len(legs)} legs.")
+                    st.info("Update each leg's option premium independently under Open Positions. Review the whole hedge group before closing legs.")
+                    st.rerun()
 
 elif page == "Open Positions":
     st.subheader("Open positions and mark-to-market")
