@@ -255,7 +255,61 @@ if page == "Overview":
 elif page == "Paper Trade":
     st.subheader("Create trade")
     st.warning("Paper only. Upstox is used only to estimate margin; no broker orders are placed.")
-    trade_type = st.radio("Trade option", ["Intraday", "Swing", "Option Hedging"], horizontal=True)
+    trade_type = st.radio("Trade option", ["Intraday", "Swing", "Option Hedging"], horizontal=True, key="paper_trade_type")
+    st.markdown("#### Automatically select a stock / index setup")
+    st.caption("Scans NSE F&O underlyings and selects the highest-scoring eligible setup for the chosen module. This fills the trade form; you must review and confirm the simulated trade.")
+    auto_col, info_col = st.columns([1,2])
+    if auto_col.button("Find best setup automatically", type="primary", use_container_width=True, key="paper_auto_pick"):
+        if not token_value():
+            st.error("Configure UPSTOX_ACCESS_TOKEN before running automatic stock selection.")
+        else:
+            try:
+                with st.spinner("Scanning NSE F&O stocks and indices for the best setup..."):
+                    scan_df, scan_errors, scan_total = scan_universe()
+                if scan_df.empty:
+                    st.warning("No valid setups were found. Check scanner diagnostics in Analysis Lab.")
+                else:
+                    eligible = scan_df.copy()
+                    if trade_type == "Swing":
+                        eligible = eligible[(eligible["daily"] == eligible["4h"]) & (eligible["score"] >= 65)]
+                    else:
+                        eligible = eligible[eligible["score"] >= 65]
+                    eligible = eligible.sort_values(["score","structure_score"], ascending=False)
+                    opened = set(load_positions("OPEN")["symbol"].astype(str)) if not load_positions("OPEN").empty else set()
+                    eligible = eligible[~eligible["symbol"].astype(str).isin(opened)]
+                    if eligible.empty:
+                        st.warning("No eligible new setup after timeframe and duplicate-position filters.")
+                    else:
+                        pick = eligible.iloc[0]
+                        st.session_state["paper_symbol"] = str(pick["symbol"])
+                        st.session_state["paper_side"] = str(pick["side"])
+                        st.session_state["paper_entry"] = float(pick["entry"])
+                        st.session_state["paper_stop"] = float(pick["stop"])
+                        st.session_state["paper_target"] = float(pick["target"])
+                        st.session_state["paper_instrument_key"] = str(pick["instrument_key"])
+                        st.session_state["paper_asset_type"] = "FUTURE"
+                        st.session_state["paper_instrument"] = "FUTURES"
+                        st.session_state["paper_notes"] = (
+                            f"Auto-selected {trade_type} | score={float(pick['score']):.0f} | "
+                            f"structure={pick.get('structure_direction','NEUTRAL')} | "
+                            f"BOS={pick.get('smc_bos','NONE')} | sweep={pick.get('liquidity_sweep','NONE')} | "
+                            f"Elliott={pick.get('elliott_context','UNCLEAR')} | "
+                            f"Harmonics={pick.get('harmonic_patterns','None')}"
+                        )
+                        st.session_state["paper_auto_pick_summary"] = {
+                            "symbol": str(pick["symbol"]), "side": str(pick["side"]),
+                            "score": float(pick["score"]), "structure_score": int(pick.get("structure_score",0)),
+                            "entry": float(pick["entry"]), "stop": float(pick["stop"]),
+                            "target": float(pick["target"]), "demand": str(pick.get("demand_zone","None")),
+                            "supply": str(pick.get("supply_zone","None")), "key": str(pick["instrument_key"])
+                        }
+                        st.rerun()
+            except Exception as exc:
+                st.error("Automatic setup selection failed: " + str(exc))
+    picked = st.session_state.get("paper_auto_pick_summary")
+    if picked:
+        info_col.success(f"Selected: {picked['symbol']} · {picked['side']} · Score {picked['score']:.0f}/98 · Entry {picked['entry']:.2f} · SL {picked['stop']:.2f} · Target {picked['target']:.2f}")
+        st.caption(f"Demand zone: {picked['demand']} · Supply zone: {picked['supply']} · Structure score: {picked['structure_score']}/100")
     with st.expander("Pre-trade confluence analysis (shared by all three modules)", expanded=True):
         st.caption("Enter the equity/index underlying. The analysis uses the cached three-year daily history and refreshes missing candles from Upstox V3.")
         ca, cb = st.columns([3,1])
@@ -305,20 +359,20 @@ elif page == "Paper Trade":
     if trade_type in ("Intraday", "Swing"):
         with st.form("paper_order", clear_on_submit=True):
             a,b,c=st.columns(3)
-            symbol=a.text_input("Symbol",placeholder="RELIANCE / NIFTY").strip().upper()
-            asset_type=b.selectbox("Asset type",["EQUITY","INDEX","FUTURE"])
-            side=c.selectbox("Side",["LONG","SHORT"])
+            symbol=a.text_input("Symbol",placeholder="RELIANCE / NIFTY",key="paper_symbol").strip().upper()
+            asset_type=b.selectbox("Asset type",["EQUITY","INDEX","FUTURE"],index=2,key="paper_asset_type")
+            side=c.selectbox("Side",["LONG","SHORT"],key="paper_side")
             d,e,f=st.columns(3)
-            instrument=d.selectbox("Instrument",["CASH","FUTURES"])
+            instrument=d.selectbox("Instrument",["CASH","FUTURES"],index=1,key="paper_instrument")
             expiry=e.text_input("Expiry (optional)",placeholder="YYYY-MM-DD")
             quantity=f.number_input("Quantity (must match lot size for F&O)",min_value=1,value=1,step=1)
             g,h,i=st.columns(3)
-            entry=g.number_input("Reference entry price",min_value=0.0,value=0.0,step=0.05)
-            stop=h.number_input("Stop-loss",min_value=0.0,value=0.0,step=0.05)
-            target=i.number_input("Target",min_value=0.0,value=0.0,step=0.05)
-            instrument_key=st.text_input("Exact Upstox instrument_key",placeholder="NSE_EQ|... or NSE_FO|...")
+            entry=g.number_input("Reference entry price",min_value=0.0,value=0.0,step=0.05,key="paper_entry")
+            stop=h.number_input("Stop-loss",min_value=0.0,value=0.0,step=0.05,key="paper_stop")
+            target=i.number_input("Target",min_value=0.0,value=0.0,step=0.05,key="paper_target")
+            instrument_key=st.text_input("Exact Upstox instrument_key",placeholder="NSE_EQ|... or NSE_FO|...",key="paper_instrument_key")
             product_code=st.selectbox("Upstox product",["I","D"],index=0 if trade_type=="Intraday" else 1,help="I = intraday; D = delivery/positional.")
-            notes=st.text_input("Setup notes",placeholder="SMC / Elliott / MTF rationale")
+            notes=st.text_input("Setup notes",placeholder="SMC / Elliott / MTF rationale",key="paper_notes")
             submitted=st.form_submit_button("Check Upstox margin and create paper trade",type="primary",use_container_width=True)
             if submitted:
                 valid = bool(symbol and entry>0 and instrument_key.strip())
