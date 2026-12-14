@@ -12,6 +12,8 @@ import plotly.express as px
 import requests
 from dotenv import load_dotenv
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
+from scanner_engine import scan_universe, token_value
 
 APP_DIR = Path(__file__).resolve().parent
 load_dotenv(APP_DIR / ".env")
@@ -418,17 +420,129 @@ elif page == "Watchlist":
             st.rerun()
 
 elif page == "Analysis Lab":
-    st.subheader("Analysis Lab")
-    st.info("This workspace is reserved for the integrated market-analysis engines. The current repository foundation does not invent market prices, Greeks, Elliott counts or SMC events.")
-    st.markdown("""
-    **Planned analysis panels**
-    - Elliott Wave: impulse/corrective candidate counts and alternate scenarios
-    - SMC: BOS, CHoCH, order blocks, FVG and liquidity sweeps
-    - MTF: 1D, 4H, 1H, 15m and 5m alignment
-    - Options: OI, PCR, IV and Greeks from a configured live/data source
-    - Confluence: transparent score breakdown and conflicting evidence
-    """)
-    st.caption("Market-data integration is the next implementation stage. Paper orders remain manual-reference simulations until then.")
+    st.subheader("Automatic NSE F&O Scanner")
+    st.caption("Universe: all current NSE F&O underlyings · Refresh: every 5 minutes · Execution: paper only")
+    if not token_value():
+        st.error("Configure UPSTOX_ACCESS_TOKEN in Streamlit Secrets before starting the scanner.")
+        st.code('UPSTOX_ACCESS_TOKEN = "your_token_here"', language="toml")
+    else:
+        st_autorefresh(interval=300000, key="fno_scanner_refresh")
+        st.info("Opening this page starts a fresh scan. The page refreshes every five minutes while it remains open.")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            risk_pct = st.number_input("Risk per trade (%)", 0.1, 2.0, 0.5, 0.1, key="scanner_risk")
+        with c2:
+            max_open = st.number_input("Maximum scanner positions", 1, 20, 5, 1, key="scanner_max_open")
+        with c3:
+            min_score = st.number_input("Minimum confluence score", 50, 98, 74, 1, key="scanner_min_score")
+        auto_paper = st.toggle("Automatically create qualifying paper trades", value=True, key="scanner_auto_paper")
+        st.caption("Position size is calculated from virtual equity × risk percentage ÷ stop distance, rounded down to the instrument lot size. Upstox margin is checked before a paper position is recorded.")
+        scan_key = "fno_scan_last_results"
+        should_scan = scan_key not in st.session_state or st.session_state.get("scanner_last_run") is None
+        if should_scan:
+            should_scan = True
+        if st.button("Run full scan now", type="primary", use_container_width=True):
+            should_scan = True
+        if should_scan:
+            progress = st.progress(0.0, text="Loading Upstox instrument master and scanning all F&O underlyings...")
+            status = st.empty()
+            try:
+                signals, errors, universe_count = scan_universe(
+                    lambda fraction, done, total: (progress.progress(fraction, text=f"Analysing {done:,} of {total:,} instruments..."), status.caption(f"Processed {done:,}/{total:,}"))
+                )
+                st.session_state[scan_key] = signals
+                st.session_state["fno_scan_errors"] = errors
+                st.session_state["fno_scan_total"] = universe_count
+                st.session_state["scanner_last_run"] = datetime.now(timezone.utc).isoformat()
+                progress.empty()
+                status.empty()
+            except Exception as exc:
+                progress.empty()
+                st.error("Scanner could not complete: " + str(exc))
+                signals = pd.DataFrame()
+        signals = st.session_state.get(scan_key, pd.DataFrame())
+        errors = st.session_state.get("fno_scan_errors", pd.DataFrame())
+        if not signals.empty:
+            st.caption("Last scan: " + str(st.session_state.get("scanner_last_run")) + " · Universe size: " + str(st.session_state.get("fno_scan_total", len(signals))))
+            st.metric("Valid market-data candidates", len(signals))
+            intraday = signals[signals["score"] >= min_score].sort_values("score", ascending=False).copy()
+            swing = signals[(signals["daily"] == signals["4h"]) & (signals["score"] >= min_score)].sort_values("score", ascending=False).copy()
+            tab1, tab2, tab3, tab4 = st.tabs(["Intraday candidates", "Swing candidates", "Options", "Rejected / diagnostics"])
+            columns = ["symbol","side","entry","stop","target","score","daily","4h","1h","15m","5m","breakout"]
+            with tab1:
+                st.caption("Intraday candidates use daily/30m context and 1h/15m/5m EMA alignment with a 5m breakout check.")
+                st.dataframe(intraday[[c for c in columns if c in intraday.columns]].head(30), use_container_width=True, hide_index=True)
+            with tab2:
+                st.caption("Swing candidates require daily and 30m trend agreement; entries and risk levels are based on the latest completed 5m aggregate. Treat these as candidates, not validated swing signals.")
+                st.dataframe(swing[[c for c in columns if c in swing.columns]].head(30), use_container_width=True, hide_index=True)
+            with tab3:
+                st.warning("Options are not auto-selected or traded in this scanner release. The option-chain/Greeks feed and expiry/contract validation must be connected before the app can responsibly select CE/PE contracts. No option prices or Greeks are estimated.")
+                st.write("The scanner currently evaluates F&O underlying futures for directional candidates. Options signals remain disabled rather than using fabricated premiums, IV, OI or Greeks.")
+            with tab4:
+                st.write("Candidates rejected because required candle history or ATR was unavailable.")
+                if errors.empty:
+                    st.success("No scanner data errors reported.")
+                else:
+                    st.dataframe(errors, use_container_width=True, hide_index=True)
+            if auto_paper:
+                st.markdown("#### Risk-sized paper execution")
+                open_now = load_positions("OPEN")
+                created = 0
+                rejected = []
+                risk_cash = equity * risk_pct / 100.0
+                existing_symbols = set(open_now["symbol"].astype(str)) if not open_now.empty else set()
+                candidates = pd.concat([intraday.assign(_type="Intraday"), swing.assign(_type="Swing")]).drop_duplicates("symbol").sort_values("score", ascending=False)
+                for _, sig in candidates.iterrows():
+                    if created >= int(max_open):
+                        break
+                    symbol = str(sig["symbol"])
+                    if symbol in existing_symbols:
+                        continue
+                    lot = max(1, int(sig["lot_size"]))
+                    risk_per_unit = abs(float(sig["entry"]) - float(sig["stop"]))
+                    qty_units = int(risk_cash / risk_per_unit) if risk_per_unit > 0 else 0
+                    qty = (qty_units // lot) * lot
+                    if qty < lot:
+                        rejected.append({"symbol":symbol,"reason":"Risk budget is below one lot."})
+                        continue
+                    trade_type = str(sig["_type"])
+                    product = "I" if trade_type == "Intraday" else "D"
+                    try:
+                        margin_result = upstox_margin([{"instrument_key":str(sig["instrument_key"]),"quantity":qty,
+                            "transaction_type":"BUY" if sig["side"]=="LONG" else "SELL","product":product,"price":float(sig["entry"])}])
+                        required = float(margin_result["final_margin"])
+                        allowed, alloc, used, remaining, cap = margin_allowed(trade_type, required)
+                        if not allowed:
+                            rejected.append({"symbol":symbol,"reason":f"Margin {fmt_money(required)} exceeds allocation/cap."})
+                            continue
+                        group_id = uuid4().hex[:12]
+                        now = datetime.now(timezone.utc).isoformat()
+                        with db() as conn:
+                            conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,quantity,entry_price,mark_price,stop_loss,target,notes,trade_type,hedge_group,instrument_key,product_code)
+                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                (now,symbol,"FUTURE",str(sig["side"]),"FUTURES",qty,float(sig["entry"]),float(sig["entry"]),
+                                 float(sig["stop"]),float(sig["target"]),f"Auto scanner paper | score={sig['score']:.0f} | MTF={sig['daily']}/{sig['4h']}/{sig['1h']}/{sig['15m']}/{sig['5m']}",
+                                 trade_type,group_id,str(sig["instrument_key"]),product))
+                            conn.execute("INSERT INTO margin_reservations(group_id,trade_type,margin,created_at) VALUES(?,?,?,?)",
+                                (group_id,trade_type,required,now))
+                        existing_symbols.add(symbol)
+                        created += 1
+                    except Exception as exc:
+                        rejected.append({"symbol":symbol,"reason":str(exc)[:220]})
+                st.success(f"Created {created} paper position(s). No broker orders were sent.")
+                if rejected:
+                    st.dataframe(pd.DataFrame(rejected), use_container_width=True, hide_index=True)
+                if created:
+                    st.rerun()
+        else:
+            st.info("No completed scan results yet. Run the scanner to retrieve current market data.")
+        st.markdown("#### Open scanner positions")
+        scanner_open = load_positions("OPEN")
+        if not scanner_open.empty:
+            scanner_open = scanner_open[scanner_open["notes"].fillna("").str.contains("Auto scanner paper", case=False)]
+            if not scanner_open.empty:
+                st.dataframe(scanner_open[["symbol","side","quantity","entry_price","mark_price","stop_loss","target","trade_type","created_at"]], use_container_width=True, hide_index=True)
+        st.caption("A five-minute Streamlit refresh is active only while this page is open in a live browser session. It is not an always-on server worker. Stop/target auto-exits require a live quote monitor, which is not yet enabled here.")
 
 elif page == "Auto Paper Trading":
     st.subheader("Automated paper execution")
