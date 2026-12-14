@@ -232,10 +232,9 @@ if page == "Overview":
 
 elif page == "Paper Trade":
     st.subheader("Create trade")
-    st.warning("All orders are virtual paper trades. Option hedge legs are recorded as a linked group; exchange margin and maximum-loss calculations are not modelled.")
+    st.warning("Paper only. Upstox is used only to estimate margin; no broker orders are placed.")
     trade_type = st.radio("Trade option", ["Intraday", "Swing", "Option Hedging"], horizontal=True)
     if trade_type in ("Intraday", "Swing"):
-        st.caption("Intraday trades are intended to close within the session. Swing trades may be held across sessions and carry overnight/gap risk.")
         with st.form("paper_order", clear_on_submit=True):
             a,b,c=st.columns(3)
             symbol=a.text_input("Symbol",placeholder="RELIANCE / NIFTY").strip().upper()
@@ -244,73 +243,102 @@ elif page == "Paper Trade":
             d,e,f=st.columns(3)
             instrument=d.selectbox("Instrument",["CASH","FUTURES"])
             expiry=e.text_input("Expiry (optional)",placeholder="YYYY-MM-DD")
-            quantity=f.number_input("Quantity / units",min_value=1,value=1,step=1)
+            quantity=f.number_input("Quantity (must match lot size for F&O)",min_value=1,value=1,step=1)
             g,h,i=st.columns(3)
-            entry=g.number_input("Reference entry price",min_value=0.0,value=0.0,step=0.05,format="%.2f")
-            stop=h.number_input("Stop-loss",min_value=0.0,value=0.0,step=0.05,format="%.2f")
-            target=i.number_input("Target",min_value=0.0,value=0.0,step=0.05,format="%.2f")
+            entry=g.number_input("Reference entry price",min_value=0.0,value=0.0,step=0.05)
+            stop=h.number_input("Stop-loss",min_value=0.0,value=0.0,step=0.05)
+            target=i.number_input("Target",min_value=0.0,value=0.0,step=0.05)
+            instrument_key=st.text_input("Exact Upstox instrument_key",placeholder="NSE_EQ|... or NSE_FO|...")
+            product_code=st.selectbox("Upstox product",["I","D"],index=0 if trade_type=="Intraday" else 1,help="I = intraday; D = delivery/positional.")
             notes=st.text_input("Setup notes",placeholder="SMC / Elliott / MTF rationale")
-            submitted=st.form_submit_button("Create paper position",type="primary",use_container_width=True)
+            submitted=st.form_submit_button("Check Upstox margin and create paper trade",type="primary",use_container_width=True)
             if submitted:
-                if not symbol or entry<=0:
-                    st.error("Enter a symbol and a positive entry price.")
-                elif stop>0 and ((side=="LONG" and stop>=entry) or (side=="SHORT" and stop<=entry)):
-                    st.error("Stop-loss must be below entry for LONG and above entry for SHORT.")
-                elif target>0 and ((side=="LONG" and target<=entry) or (side=="SHORT" and target>=entry)):
-                    st.error("Target must be above entry for LONG and below entry for SHORT.")
+                valid = bool(symbol and entry>0 and instrument_key.strip())
+                valid = valid and not (stop>0 and ((side=="LONG" and stop>=entry) or (side=="SHORT" and stop<=entry)))
+                valid = valid and not (target>0 and ((side=="LONG" and target<=entry) or (side=="SHORT" and target>=entry)))
+                if not valid:
+                    st.error("Check symbol, positive entry, instrument key and stop/target direction.")
                 else:
-                    now=datetime.now(timezone.utc).isoformat()
-                    with db() as conn:
-                        conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,quantity,
-                        entry_price,mark_price,stop_loss,target,notes,trade_type)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (now,symbol,asset_type,side,instrument,expiry or None,int(quantity),float(entry),float(entry),
-                         stop or None,target or None,notes,trade_type))
-                    st.success(f"{trade_type} paper position created for {symbol}.")
-                    st.rerun()
+                    try:
+                        result=upstox_margin([{"instrument_key":instrument_key.strip(),"quantity":int(quantity),
+                            "transaction_type":"BUY" if side=="LONG" else "SELL","product":product_code,"price":float(entry)}])
+                        required=float(result["final_margin"])
+                        allowed,alloc,used,remaining=margin_allowed(trade_type,required)
+                        st.session_state["last_margin_result"]=result
+                        st.metric("Upstox final margin",fmt_money(required))
+                        if not allowed:
+                            st.error("Trade blocked: required margin exceeds remaining allocation. Budget "+fmt_money(remaining)+"; required "+fmt_money(required)+".")
+                        else:
+                            group_id=uuid4().hex[:12]
+                            now=datetime.now(timezone.utc).isoformat()
+                            with db() as conn:
+                                conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,quantity,entry_price,mark_price,stop_loss,target,notes,trade_type,hedge_group,instrument_key,product_code)
+                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                (now,symbol,asset_type,side,instrument,expiry or None,int(quantity),float(entry),float(entry),stop or None,target or None,notes,trade_type,group_id,instrument_key.strip(),product_code))
+                                conn.execute("INSERT INTO margin_reservations(group_id,trade_type,margin,created_at) VALUES(?,?,?,?)",
+                                    (group_id,trade_type,required,now))
+                            st.success("Paper trade created. Margin reserved: "+fmt_money(required)+". Allocation: "+fmt_money(alloc)+".")
+                            st.rerun()
+                    except Exception as exc:
+                        st.error("Margin check failed; no paper trade created. "+str(exc))
     else:
         st.markdown("#### Multi-leg option hedge")
-        st.caption("Create a linked 2–4 leg virtual options strategy. Use the same underlying and expiry for all legs. Enter option premium prices, not the underlying spot price.")
+        st.caption("Upstox calculates the complete basket margin (including any eligible hedge benefit). Enter the exact instrument key for every leg.")
         with st.form("option_hedge_form",clear_on_submit=True):
             a,b,c=st.columns(3)
             underlying=a.text_input("Underlying",placeholder="NIFTY / BANKNIFTY / RELIANCE").strip().upper()
             expiry=b.text_input("Expiry",placeholder="YYYY-MM-DD")
             hedge_name=c.selectbox("Hedge strategy",["Bull Call Spread","Bear Put Spread","Bear Call Spread","Bull Put Spread","Long Straddle","Long Strangle","Iron Condor","Protective Put","Custom Multi-leg"])
             leg_count=st.selectbox("Number of legs",[2,3,4],index=1 if hedge_name in ["Iron Condor","Custom Multi-leg"] else 0)
-            st.markdown("**Enter each option leg**")
             legs=[]
             for idx in range(int(leg_count)):
-                st.markdown(f"Leg {idx+1}")
+                st.markdown("**Leg "+str(idx+1)+"**")
                 x1,x2,x3,x4,x5=st.columns(5)
-                leg_side=x1.selectbox("Position",["BUY","SELL"],key=f"hedge_side_{idx}")
-                right=x2.selectbox("Option",["CE","PE"],key=f"hedge_right_{idx}")
-                strike_val=x3.number_input("Strike",min_value=0.0,step=50.0,key=f"hedge_strike_{idx}")
-                premium=x4.number_input("Premium",min_value=0.0,step=0.05,key=f"hedge_premium_{idx}")
-                lots=x5.number_input("Lots",min_value=1,value=1,step=1,key=f"hedge_lots_{idx}")
-                legs.append((leg_side,right,strike_val,premium,int(lots)))
-            lot_size=st.number_input("Units per lot (enter the correct exchange lot size)",min_value=1,value=1,step=1)
-            hedge_notes=st.text_input("Hedge notes",placeholder="Reason, expected range, adjustment plan")
-            create_hedge=st.form_submit_button("Create linked hedge legs",type="primary",use_container_width=True)
+                leg_side=x1.selectbox("Position",["BUY","SELL"],key="hedge_side_"+str(idx))
+                right=x2.selectbox("Option",["CE","PE"],key="hedge_right_"+str(idx))
+                strike_val=x3.number_input("Strike",min_value=0.0,step=50.0,key="hedge_strike_"+str(idx))
+                premium=x4.number_input("Premium",min_value=0.0,step=0.05,key="hedge_premium_"+str(idx))
+                lots=x5.number_input("Lots",min_value=1,value=1,step=1,key="hedge_lots_"+str(idx))
+                leg_key=st.text_input("Upstox instrument_key",placeholder="NSE_FO|...",key="hedge_key_"+str(idx)).strip()
+                legs.append((leg_side,right,strike_val,premium,int(lots),leg_key))
+            lot_size=st.number_input("Units per lot (enter current exchange lot size)",min_value=1,value=1,step=1)
+            hedge_notes=st.text_input("Hedge notes",placeholder="Expected range / adjustment plan")
+            create_hedge=st.form_submit_button("Calculate basket margin and create hedge",type="primary",use_container_width=True)
             if create_hedge:
-                if not underlying or not expiry or any(x[2]<=0 or x[3]<=0 for x in legs):
-                    st.error("Enter underlying, expiry, positive strikes and premiums for every leg.")
+                keys=[leg[5] for leg in legs]
+                if not underlying or not expiry or any(leg[2]<=0 or leg[3]<=0 or not leg[5] for leg in legs):
+                    st.error("Enter underlying, expiry, positive strike/premium and instrument key for every leg.")
+                elif len(keys)!=len(set(keys)):
+                    st.error("Upstox margin API does not accept duplicate instrument keys in one request.")
                 else:
-                    group_id=uuid4().hex[:12]
-                    now=datetime.now(timezone.utc).isoformat()
-                    with db() as conn:
-                        for leg_side,right,strike_val,premium,lots in legs:
-                            conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,strike,quantity,
-                            entry_price,mark_price,notes,trade_type,strategy_name,hedge_group,option_type)
-                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                            (now,underlying,"OPTION","LONG" if leg_side=="BUY" else "SHORT",
-                             "CALL (CE)" if right=="CE" else "PUT (PE)",expiry,float(strike_val),
-                             int(lots*lot_size),float(premium),float(premium),
-                             f"{hedge_notes} | {hedge_name} | {leg_side} {right}", "Option Hedging",
-                             hedge_name,group_id,right))
-                    st.success(f"Created {hedge_name} as linked paper hedge {group_id} with {len(legs)} legs.")
-                    st.info("Update each leg's option premium independently under Open Positions. Review the whole hedge group before closing legs.")
-                    st.rerun()
-
+                    try:
+                        basket=[{"instrument_key":key,"quantity":int(lots*lot_size),"transaction_type":leg_side,
+                                 "product":"D","price":float(premium)}
+                                for leg_side,right,strike,premium,lots,key in legs]
+                        result=upstox_margin(basket)
+                        required=float(result["final_margin"])
+                        allowed,alloc,used,remaining=margin_allowed("Option Hedging",required)
+                        st.session_state["last_margin_result"]=result
+                        st.metric("Basket margin before benefit",fmt_money(float(result["required_margin"])))
+                        st.metric("Final basket margin after benefit",fmt_money(required))
+                        if not allowed:
+                            st.error("Hedge blocked: margin exceeds remaining option-hedging allocation "+fmt_money(remaining)+".")
+                        else:
+                            group_id=uuid4().hex[:12]
+                            now=datetime.now(timezone.utc).isoformat()
+                            with db() as conn:
+                                for leg_side,right,strike,premium,lots,key in legs:
+                                    conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,expiry,strike,quantity,entry_price,mark_price,notes,trade_type,strategy_name,hedge_group,option_type,instrument_key,product_code)
+                                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                    (now,underlying,"OPTION","LONG" if leg_side=="BUY" else "SHORT","CALL (CE)" if right=="CE" else "PUT (PE)",
+                                     expiry,float(strike),int(lots*lot_size),float(premium),float(premium),
+                                     hedge_notes+" | "+hedge_name+" | "+leg_side+" "+right,"Option Hedging",hedge_name,group_id,right,key,"D"))
+                                conn.execute("INSERT INTO margin_reservations(group_id,trade_type,margin,created_at) VALUES(?,?,?,?)",
+                                    (group_id,"Option Hedging",required,now))
+                            st.success("Linked hedge created. Upstox final basket margin reserved: "+fmt_money(required)+".")
+                            st.rerun()
+                    except Exception as exc:
+                        st.error("Basket margin check failed; no hedge legs created. "+str(exc))
 elif page == "Open Positions":
     st.subheader("Open positions and mark-to-market")
     df = load_positions("OPEN")
