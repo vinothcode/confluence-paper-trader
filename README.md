@@ -65,3 +65,19 @@ The **ML Learning Lab** restores the supplied Confluence Analyzer model families
 The classifier reports a robust median-probability ensemble and out-of-sample metrics. The regression ensemble reports high/low forecasts, MAE/RMSE and error-based stop buffers. Validation is chronological with a purged forecast-horizon gap; samples are not shuffled.
 
 When **Automatically retrain when a new bar arrives** is enabled, the page checks for new daily or 30-minute candles every five minutes while it remains open. On a new bar, models are retrained using the expanded historical dataset and a run summary is saved to SQLite. This is repeated batch retraining, not online/streaming learning. It does not guarantee better precision: monitor later out-of-sample performance and account for transaction costs, slippage and regime changes. No ML forecast directly places an order.
+
+
+## Three-year supply/demand and confluence research
+
+The Analysis Lab now enriches its F&O futures candidates with a separate rule-based confluence module:
+- **Supply and demand (primary context):** pivot-based zones, fresh/retested status, active zones and nearest opposing zones.
+- **SMC:** swing-break/BOS context and wick-through/reclaim liquidity-sweep detection. These are transparent heuristics, not a full institutional order-flow feed.
+- **Harmonic patterns:** approximate X-A-B-C-D pivot-ratio checks for Gartley, Bat, Butterfly and Crab.
+- **Elliott context:** swing-sequence heuristic for higher-high/higher-low or lower-high/lower-low structures. It is not a formal Elliott Wave count and does not claim to identify all motive/corrective waves.
+
+### Historical data policy
+The history_store.py module uses the Upstox Historical Candle API V3 to bootstrap three years of daily OHLCV history, store candles in data/market_history.sqlite, and append/refresh new daily candles on subsequent scans. Timestamp uniqueness prevents duplicate bars. The scanner uses this cached daily series for structural analysis. The current 30-minute and 1-minute/derived 5-minute entry confirmation still uses the existing scanner candle path; the three-year archive is daily, not three years of intraday bars.
+
+The cache is local SQLite. On Streamlit hosting with ephemeral storage it may be lost on restart/redeploy; use persistent disk or managed database storage for durable history. Initial history download can take several API requests per instrument. Upstox V3 imposes timeframe-specific retrieval windows, so intraday history must be fetched in smaller chunks if enabled.
+
+**Signal limitations:** zone identification, BOS, sweeps, harmonic ratios and Elliott context are algorithmic approximations. They need chart-by-chart validation and backtesting before being used for trade decisions. The scanner's current swing entry trigger still references the latest 5-minute aggregate; it is not yet a fully separate swing execution model. Option hedging remains manually constructed and does not yet consume the confluence engine to select option legs or coordinate basket exits.
