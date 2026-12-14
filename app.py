@@ -274,7 +274,7 @@ elif page == "Paper Trade":
                         st.session_state["last_margin_result"]=result
                         st.metric("Upstox final margin",fmt_money(required))
                         if not allowed:
-                            st.error("Trade blocked: required margin exceeds remaining allocation. Budget "+fmt_money(remaining)+"; required "+fmt_money(required)+".")
+                            st.error("Trade blocked. Required margin "+fmt_money(required)+", remaining strategy allocation "+fmt_money(remaining)+", maximum per-trade margin "+fmt_money(per_trade_cap)+".")
                         else:
                             group_id=uuid4().hex[:12]
                             now=datetime.now(timezone.utc).isoformat()
@@ -329,7 +329,7 @@ elif page == "Paper Trade":
                         st.metric("Basket margin before benefit",fmt_money(float(result["required_margin"])))
                         st.metric("Final basket margin after benefit",fmt_money(required))
                         if not allowed:
-                            st.error("Hedge blocked: margin exceeds remaining option-hedging allocation "+fmt_money(remaining)+".")
+                            st.error("Hedge blocked. Required basket margin "+fmt_money(required)+", remaining option-hedging allocation "+fmt_money(remaining)+", maximum per-trade margin "+fmt_money(per_trade_cap)+".")
                         else:
                             group_id=uuid4().hex[:12]
                             now=datetime.now(timezone.utc).isoformat()
