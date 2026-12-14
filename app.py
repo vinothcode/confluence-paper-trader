@@ -497,8 +497,10 @@ elif page == "Watchlist":
 
 elif page == "ML Learning Lab":
     st.subheader("Machine-learning research and repeated retraining")
-    st.caption("Restored classifier and regression families from the supplied Confluence Analyzer source. Retraining is repeated when a newer market-data bar arrives; this is periodic batch retraining, not online learning.")
+    st.caption("Train one instrument or a selected market universe. Each instrument uses the same chronological holdout, 14 classifier families and 6 price-forecast models. Batch training is compute-intensive.")
     from ml_analysis import compare_models, forecast_price_levels
+    from watchlist_universe import load_nse_universe
+    from scanner_engine import fno_universe
 
     with db() as conn:
         conn.execute("""CREATE TABLE IF NOT EXISTS ml_training_runs (
@@ -507,113 +509,148 @@ elif page == "ML Learning Lab":
             training_samples INTEGER, holdout_samples INTEGER, best_model TEXT,
             balanced_accuracy REAL, ensemble_probability_up REAL,
             forecast_low REAL, forecast_high REAL)""")
-        wl = pd.read_sql_query("SELECT symbol FROM watchlist ORDER BY symbol", conn)
+        watch = pd.read_sql_query("SELECT symbol FROM watchlist", conn)
+
     try:
         master = instrument_master()
-        if not {"segment","instrument_type","trading_symbol","instrument_key"}.issubset(master.columns):
-            raise RuntimeError("Upstox instrument master is missing the required symbol/key fields.")
-        eligible = master[
-            (master["segment"].astype(str).isin(["NSE_EQ","NSE_INDEX"])) &
-            (master["instrument_type"].astype(str).str.upper().isin(["EQ","INDEX"]))
-        ].copy()
-        eligible["symbol"] = eligible["trading_symbol"].astype(str).str.upper()
-        eligible = eligible.drop_duplicates("symbol").sort_values("symbol")
-        symbols = sorted(set(eligible["symbol"]) | (set(wl["symbol"].astype(str).str.upper()) if not wl.empty else set()))
-        if not symbols:
-            st.warning("No eligible NSE instruments were found in the Upstox instrument master.")
+        required = {"segment","instrument_type","trading_symbol","instrument_key"}
+        if not required.issubset(master.columns):
+            raise RuntimeError("Upstox instrument master is missing: " + ", ".join(sorted(required-set(master.columns))))
+        eq = master[(master["segment"].astype(str)=="NSE_EQ") & (master["instrument_type"].astype(str).str.upper()=="EQ")].copy()
+        eq["symbol"] = eq["trading_symbol"].astype(str).str.strip().str.upper()
+        eq = eq[eq["symbol"].ne("")].drop_duplicates("symbol")
+        idx = master[(master["segment"].astype(str)=="NSE_INDEX") & (master["instrument_type"].astype(str).str.upper()=="INDEX")].copy()
+        idx["symbol"] = idx["trading_symbol"].astype(str).str.strip().str.upper()
+        idx = idx[idx["symbol"].ne("")].drop_duplicates("symbol")
+
+        with st.spinner("Loading NSE index constituents and current F&O underlyings..."):
+            universe, source_notes = load_nse_universe()
+            fno = fno_universe()
+        fno_symbols = set(fno["name"].astype(str).str.upper()) if not fno.empty else set()
+        members = {name: set() for name in universe["symbol"]}
+        for row in universe.itertuples(index=False):
+            for name in str(row.indices).split("|"):
+                if name:
+                    members.setdefault(name, set()).add(str(row.symbol).upper())
+
+        # Index instruments are matched by trading symbol/name; constituent stocks use NSE equity keys.
+        idx_names = set(idx["symbol"])
+        index_aliases = {
+            "NIFTY 50": ["NIFTY 50","NIFTY"],
+            "NIFTY BANK": ["NIFTY BANK","BANKNIFTY"],
+            "NIFTY MIDCAP 50": ["NIFTY MIDCAP 50"],
+            "NIFTY MIDCAP 100": ["NIFTY MIDCAP 100"],
+            "NIFTY MIDCAP 150": ["NIFTY MIDCAP 150"],
+        }
+        c1,c2,c3 = st.columns([2,1,1])
+        universe_choice = c1.selectbox("Training universe", [
+            "Single instrument","All NSE stocks","NSE F&O stocks","NIFTY Midcap 50 + stocks",
+            "NIFTY Midcap 100 + stocks","NIFTY Midcap 150 + stocks",
+            "NIFTY 50 + stocks","BANKNIFTY + stocks"
+        ], key="ml_universe_choice")
+        timeframe = c2.selectbox("Timeframe",["Daily","30-minute"],key="ml_batch_timeframe")
+        horizon = c3.number_input("Forecast horizon (bars)",1,10,1,key="ml_batch_horizon")
+        auto_retrain = st.toggle("Automatically retrain when a new bar arrives (single instrument only)",value=False,key="ml_batch_auto")
+        interval = "day" if timeframe=="Daily" else "30minute"
+
+        if universe_choice == "Single instrument":
+            available = pd.concat([eq[["symbol"]],idx[["symbol"]]],ignore_index=True).drop_duplicates().sort_values("symbol")
+            symbol = st.selectbox("Stock / index",available["symbol"].tolist(),key="ml_single_symbol")
+            selected_symbols = [symbol]
         else:
-            x1,x2,x3 = st.columns([2,1,1])
-            symbol = x1.selectbox("Stock / index", symbols, key="ml_symbol")
-            timeframe = x2.selectbox("Training timeframe", ["Daily","30-minute"], key="ml_timeframe")
-            horizon = x3.number_input("Forecast horizon (bars)", min_value=1, max_value=10, value=1, step=1, key="ml_horizon")
-            auto_retrain = st.toggle("Automatically retrain when a new bar arrives", value=True, key="ml_auto_retrain")
-            if AUTO_REFRESH_AVAILABLE and auto_retrain:
-                st_autorefresh(interval=300000, key="ml_learning_refresh")
-                st.caption("This page checks for new data every five minutes while open.")
-            match = eligible[eligible["symbol"] == symbol]
-            if match.empty:
-                st.error("The selected symbol is not available in the current Upstox NSE equity/index instrument master.")
+            if universe_choice == "All NSE stocks":
+                selected_symbols = sorted(eq["symbol"].unique())
+            elif universe_choice == "NSE F&O stocks":
+                selected_symbols = sorted(set(eq["symbol"]) & fno_symbols)
             else:
-                instrument_key = str(match.iloc[0]["instrument_key"])
-                interval = "day" if timeframe == "Daily" else "30minute"
+                index_name = {
+                    "NIFTY Midcap 50 + stocks":"NIFTY MIDCAP 50",
+                    "NIFTY Midcap 100 + stocks":"NIFTY MIDCAP 100",
+                    "NIFTY Midcap 150 + stocks":"NIFTY MIDCAP 150",
+                    "NIFTY 50 + stocks":"NIFTY 50",
+                    "BANKNIFTY + stocks":"NIFTY BANK",
+                }[universe_choice]
+                selected_symbols = sorted(members.get(index_name,set()))
+                aliases = index_aliases.get(index_name,[])
+                selected_symbols += [x for x in aliases if x in idx_names]
+            selected_symbols = sorted(set(selected_symbols))
+            st.metric("Instruments in selected universe",f"{len(selected_symbols):,}")
+            cap = st.selectbox("Maximum instruments to train in this run",[25,50,100,250,"All"],index=1,key="ml_batch_cap")
+            if cap != "All":
+                selected_symbols = selected_symbols[:int(cap)]
+            st.caption(f"This run will train {len(selected_symbols):,} instrument(s). Choose All only if you can allow a long-running batch.")
+            if source_notes:
+                with st.expander("Universe source diagnostics"):
+                    st.write(source_notes)
+
+        st.caption("For index instruments, the app uses the Upstox NSE_INDEX instrument key when available. Constituents are trained using their NSE equity instrument keys.")
+        key_map = dict(zip(eq["symbol"],eq["instrument_key"]))
+        key_map.update(dict(zip(idx["symbol"],idx["instrument_key"])))
+        train_now = st.button("Train / retrain selected universe",type="primary",use_container_width=True,disabled=not selected_symbols)
+        if train_now:
+            rows=[]; failures=[]
+            progress=st.progress(0.0,text="Preparing training batch...")
+            status=st.empty()
+            for n,sym in enumerate(selected_symbols,1):
+                ikey=key_map.get(sym)
+                if not ikey:
+                    failures.append({"symbol":sym,"reason":"No matching NSE equity/index instrument key."})
+                    progress.progress(n/len(selected_symbols),text=f"Skipped {n}/{len(selected_symbols)}")
+                    continue
                 try:
-                    bars = candles(instrument_key, interval)
-                    if bars.empty:
-                        st.warning("No historical candles returned for this instrument.")
-                    else:
-                        last_bar = str(bars.iloc[-1]["timestamp"])
-                        with db() as conn:
-                            previous = conn.execute("""SELECT last_bar FROM ml_training_runs
-                                WHERE symbol=? AND timeframe=? AND horizon=? ORDER BY id DESC LIMIT 1""",
-                                (symbol,timeframe,int(horizon))).fetchone()
-                        state_key = f"ml_result_{symbol}_{timeframe}_{int(horizon)}"
-                        previous_bar = previous["last_bar"] if previous else None
-                        new_bar = previous_bar != last_bar
-                        force = st.button("Train / retrain models now", type="primary", use_container_width=True)
-                        should_train = force or (auto_retrain and (new_bar or state_key not in st.session_state) and len(bars) >= 130)
-                        if should_train:
-                            with st.spinner(f"Training 14 classifiers and 6 price-forecast models for {symbol}..."):
-                                cls = compare_models(bars, int(horizon))
-                                reg = forecast_price_levels(bars, int(horizon))
-                                st.session_state[state_key] = {"classifier":cls,"regression":reg,"last_bar":last_bar}
-                                if "error" not in cls and "error" not in reg:
-                                    best = cls["models"][1] if len(cls["models"]) > 1 else cls["models"][0]
-                                    ens = cls["models"][0]
-                                    forecast = reg["ensemble"]
-                                    with db() as conn:
-                                        conn.execute("""INSERT INTO ml_training_runs
-                                            (symbol,timeframe,horizon,last_bar,trained_at,training_samples,holdout_samples,
-                                             best_model,balanced_accuracy,ensemble_probability_up,forecast_low,forecast_high)
-                                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                            (symbol,timeframe,int(horizon),last_bar,datetime.now(timezone.utc).isoformat(),
-                                             int(cls["training_samples"]),int(cls["holdout_samples"]),best["method"],
-                                             float(best["balanced_accuracy"]),float(ens["probability_up"]),
-                                             float(forecast["forecast_low"]),float(forecast["forecast_high"])))
-                        result = st.session_state.get(state_key)
-                        if result:
-                            cls=result["classifier"]; reg=result["regression"]
-                            st.caption(f"Last model training bar: {result['last_bar']} · Latest available candle: {last_bar}")
-                            if "error" in cls:
-                                st.error(cls["error"])
-                            else:
-                                ens=cls["models"][0]; best=cls["models"][1] if len(cls["models"])>1 else ens
-                                m1,m2,m3,m4=st.columns(4)
-                                m1.metric("Ensemble direction",ens["direction"])
-                                m2.metric("Ensemble probability UP",f"{ens['probability_up']*100:.1f}%")
-                                m3.metric("Holdout balanced accuracy",f"{ens['balanced_accuracy']*100:.1f}%")
-                                m4.metric("Best individual model",best["method"])
-                                st.markdown("#### Classifier comparison")
-                                show=pd.DataFrame([{k:r.get(k) for k in ["method","direction","probability_up","accuracy","balanced_accuracy","precision","recall","f1","mcc","brier","auc"]} for r in cls["models"]])
-                                st.dataframe(show,use_container_width=True,hide_index=True)
-                                st.caption(cls.get("validation","Chronological validation."))
-                            if "error" in reg:
-                                st.error(reg["error"])
-                            else:
-                                f=reg["ensemble"]
-                                st.markdown("#### High / low forecast ensemble")
-                                z1,z2,z3,z4=st.columns(4)
-                                z1.metric("Forecast low",fmt_money(f["forecast_low"]))
-                                z2.metric("Forecast high",fmt_money(f["forecast_high"]))
-                                z3.metric("Low MAE",fmt_money(f["low_mae"]))
-                                z4.metric("High MAE",fmt_money(f["high_mae"]))
-                                st.dataframe(pd.DataFrame(reg["models"]),use_container_width=True,hide_index=True)
-                                st.caption("Forecast levels are model estimates. They are not validated trade instructions.")
-                        elif not should_train:
-                            st.info("No stored model result in this browser session yet. Click Train / retrain models now to create the first run.")
-                        if not auto_retrain and not force:
-                            st.caption("Automatic retraining is off. Use the manual button when you want to train again.")
+                    bars=candles(str(ikey),interval)
+                    if len(bars)<130:
+                        raise ValueError(f"Only {len(bars)} candles; at least 130 required.")
+                    cls=compare_models(bars,int(horizon))
+                    reg=forecast_price_levels(bars,int(horizon))
+                    if "error" in cls or "error" in reg:
+                        raise ValueError("Classifier: "+str(cls.get("error","OK"))+" | Regression: "+str(reg.get("error","OK")))
+                    ens=cls["models"][0]
+                    best=cls["models"][1] if len(cls["models"])>1 else ens
+                    fc=reg["ensemble"]
+                    with db() as conn:
+                        conn.execute("""INSERT INTO ml_training_runs
+                            (symbol,timeframe,horizon,last_bar,trained_at,training_samples,holdout_samples,best_model,
+                             balanced_accuracy,ensemble_probability_up,forecast_low,forecast_high)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (sym,timeframe,int(horizon),str(bars.iloc[-1]["timestamp"]),datetime.now(timezone.utc).isoformat(),
+                             int(cls["training_samples"]),int(cls["holdout_samples"]),best["method"],
+                             float(best["balanced_accuracy"]),float(ens["probability_up"]),
+                             float(fc["forecast_low"]),float(fc["forecast_high"])))
+                    rows.append({"symbol":sym,"direction":ens["direction"],"probability_up":ens["probability_up"],
+                        "balanced_accuracy":best["balanced_accuracy"],"best_model":best["method"],
+                        "forecast_low":fc["forecast_low"],"forecast_high":fc["forecast_high"],
+                        "last_bar":str(bars.iloc[-1]["timestamp"])})
                 except Exception as exc:
-                    st.error("ML data/training error: " + str(exc))
+                    failures.append({"symbol":sym,"reason":str(exc)[:240]})
+                progress.progress(n/len(selected_symbols),text=f"Trained {n}/{len(selected_symbols)} instruments...")
+                status.caption(f"Successful: {len(rows)} · Failed/skipped: {len(failures)}")
+            progress.empty()
+            status.empty()
+            st.session_state["ml_batch_results"]=pd.DataFrame(rows)
+            st.session_state["ml_batch_failures"]=pd.DataFrame(failures)
+            st.session_state["ml_batch_scope"]=universe_choice
+            st.success(f"Batch complete: {len(rows)} trained, {len(failures)} failed or skipped. No paper trades were created.")
+        results=st.session_state.get("ml_batch_results",pd.DataFrame())
+        if not results.empty:
+            st.markdown("#### Latest batch results")
+            st.dataframe(results.sort_values("balanced_accuracy",ascending=False),use_container_width=True,hide_index=True)
+            st.download_button("Download batch results CSV",results.to_csv(index=False).encode("utf-8"),"ml_batch_results.csv","text/csv")
+        failures=st.session_state.get("ml_batch_failures",pd.DataFrame())
+        if not failures.empty:
+            with st.expander(f"Training errors / skipped instruments ({len(failures)})"):
+                st.dataframe(failures,use_container_width=True,hide_index=True)
         with db() as conn:
-            history = pd.read_sql_query("SELECT * FROM ml_training_runs ORDER BY id DESC LIMIT 30", conn)
+            history=pd.read_sql_query("SELECT * FROM ml_training_runs ORDER BY id DESC LIMIT 100",conn)
         st.markdown("#### Persistent retraining history")
         if history.empty:
             st.info("No model training runs recorded yet.")
         else:
             st.dataframe(history,use_container_width=True,hide_index=True)
     except Exception as exc:
-        st.error("Could not load the ML instrument universe: " + str(exc))
-    st.warning("Repeated retraining does not guarantee higher precision. The app records out-of-sample metrics so performance can be monitored; a model should be trusted only if it improves on later unseen data after costs and slippage.")
+        st.error("Could not load the ML training universe: "+str(exc))
+    st.warning("This is repeated batch fitting when you run it, not online learning. Batch runs can be lengthy and API-rate-limited. Retraining does not guarantee higher precision; compare later unseen results after costs and slippage. All outputs are research estimates; no broker orders or automatic paper trades are created.")
+
 
 elif page == "Analysis Lab":
     st.subheader("Automatic NSE F&O Scanner")
