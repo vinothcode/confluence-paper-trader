@@ -708,12 +708,12 @@ elif page == "Analysis Lab":
             intraday = signals[signals["score"] >= min_score].sort_values("score", ascending=False).copy()
             swing = signals[(signals["daily"] == signals["4h"]) & (signals["score"] >= min_score)].sort_values("score", ascending=False).copy()
             tab1, tab2, tab3, tab4 = st.tabs(["Intraday candidates", "Swing candidates", "Options", "Rejected / diagnostics"])
-            columns = ["symbol","side","entry","stop","target","score","daily","4h","1h","15m","5m","breakout"]
+            columns = ["symbol","side","entry","stop","target","score","structure_direction","structure_score","smc_bos","liquidity_sweep","elliott_context","harmonic_patterns","demand_zone","supply_zone","daily","4h","1h","15m","5m","breakout"]
             with tab1:
-                st.caption("Intraday candidates use daily/30m context and 1h/15m/5m EMA alignment with a 5m breakout check.")
+                st.caption("Intraday candidates combine three-year cached daily supply/demand structure, SMC BOS/liquidity sweeps, harmonic and Elliott swing context with current 30m/1h/15m/5m confirmation.")
                 st.dataframe(intraday[[c for c in columns if c in intraday.columns]].head(30), use_container_width=True, hide_index=True)
             with tab2:
-                st.caption("Swing candidates require daily and 30m trend agreement; entries and risk levels are based on the latest completed 5m aggregate. Treat these as candidates, not validated swing signals.")
+                st.caption("Swing candidates require daily and 30m trend agreement. Three-year daily supply/demand and market-structure context is included; the current trigger still references the latest 5m aggregate, so treat it as a candidate rather than a completed swing strategy.")
                 st.dataframe(swing[[c for c in columns if c in swing.columns]].head(30), use_container_width=True, hide_index=True)
             with tab3:
                 st.warning("Options are not auto-selected or traded in this scanner release. The option-chain/Greeks feed and expiry/contract validation must be connected before the app can responsibly select CE/PE contracts. No option prices or Greeks are estimated.")
