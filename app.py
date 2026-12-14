@@ -256,6 +256,7 @@ elif page == "Historical Backtest":
     st.subheader("Historical paper-strategy backtest")
     st.caption("Replay up to the most recent 60 calendar days of Upstox historical 30-minute candles. This page does not create live positions or send broker orders.")
     from backtest_engine import replay, metrics
+    from watchlist_universe import load_nse_universe
     master = instrument_master()
     required = {"segment","instrument_type","trading_symbol","instrument_key"}
     if not required.issubset(master.columns):
@@ -282,30 +283,64 @@ elif page == "Historical Backtest":
         watch_symbols = set(watch["match_key"]) - {""}
         watch_universe = eligible[eligible["match_key"].isin(watch_symbols)].copy()
         c0,c1,c2,c3 = st.columns([1.5,1,1,1])
-        scope = c0.radio("Backtest universe", ["One stock / index","All stocks in Watchlist"], horizontal=False, key="bt_scope")
+        scope = c0.radio("Backtest universe", ["One stock / index","All stocks in Watchlist","Import / backtest by sector"], horizontal=False, key="bt_scope")
         days = c1.selectbox("Historical period (days)",[30,45,60],index=2,key="bt_days")
         rr = c2.selectbox("Reward / risk", [1.5,2.0,2.5,3.0],index=1,key="bt_rr")
         initial_equity = c3.number_input("Starting equity (₹)",min_value=10000.0,value=1000000.0,step=50000.0,key="bt_initial_equity")
+        sector_universe = pd.DataFrame()
+        selected_sector_names = []
         if scope == "One stock / index":
             chosen = st.selectbox("Stock / index",eligible["label"].tolist(),key="bt_symbol")
             selected_universe = eligible[eligible["label"]==chosen].copy()
-        else:
+        elif scope == "All stocks in Watchlist":
             selected_universe = watch_universe
             st.caption(f"Watchlist universe: {len(watch_symbols)} saved symbols; {len(selected_universe)} matched to the current Upstox instrument master.")
             if watch.empty:
-                st.warning("Your watchlist is empty. Open Watchlist → Load / refresh NSE stock, sector and index lists → Import ALL NSE stocks.")
+                st.warning("Your watchlist is empty. Use Import / backtest by sector below, or import stocks from the Watchlist page.")
             elif selected_universe.empty:
-                st.error("The watchlist contains symbols, but none matched. The matcher now ignores .NS / -EQ suffixes and accepts NSE_EQ master rows with valid instrument keys. Check the diagnostics below.")
+                st.error("No watchlist symbols matched. Use Import / backtest by sector to load the official NSE universe and populate the watchlist.")
                 st.write("Saved watchlist examples:", watch["symbol"].head(15).tolist())
-                st.write("Available NSE_EQ master examples:", eligible["label"].head(15).tolist())
+                st.write("Available NSE master examples:", eligible["label"].head(15).tolist())
             missing = sorted(watch_symbols-set(selected_universe["match_key"]))
             if missing:
-                st.warning(f"{len(missing)} watchlist symbol(s) could not be mapped to an NSE equity/index instrument and will be skipped: {', '.join(missing[:20])}" + (" ..." if len(missing)>20 else ""))
+                st.warning(f"{len(missing)} watchlist symbol(s) could not be mapped and will be skipped: {', '.join(missing[:20])}" + (" ..." if len(missing)>20 else ""))
+        else:
+            st.markdown("#### Load NSE stocks with the same sector classification used in Watchlist")
+            if st.button("Load / refresh NSE sector-wise stock universe",key="bt_load_sector_universe",use_container_width=True):
+                try:
+                    with st.spinner("Loading NSE equity symbols and NIFTY 500 sector classification..."):
+                        uni, notes = load_nse_universe()
+                    st.session_state["bt_sector_universe"] = uni
+                    st.session_state["bt_sector_notes"] = notes
+                    st.success(f"Loaded {len(uni):,} NSE equity symbols.")
+                except Exception as exc:
+                    st.error("Could not load sector-wise NSE universe: "+str(exc))
+            sector_universe = st.session_state.get("bt_sector_universe",pd.DataFrame())
+            if not sector_universe.empty:
+                sector_names=sorted(x for x in sector_universe["sector"].dropna().astype(str).unique() if x)
+                selected_sector_names=st.multiselect("Select sector(s)",sector_names,key="bt_sector_filter")
+                filtered_sector=sector_universe[sector_universe["sector"].isin(selected_sector_names)].copy() if selected_sector_names else sector_universe.iloc[0:0].copy()
+                filtered_sector["match_key"]=filtered_sector["symbol"].map(_symbol_key)
+                selected_universe=eligible[eligible["match_key"].isin(set(filtered_sector["match_key"]))].copy()
+                st.caption(f"{len(filtered_sector):,} NSE stocks in selected sectors; {len(selected_universe):,} mapped to Upstox instruments.")
+                if st.button("Import selected sector stocks into Watchlist",disabled=filtered_sector.empty,key="bt_import_sector_stocks",use_container_width=True):
+                    with db() as conn:
+                        conn.executemany("""INSERT INTO watchlist(symbol,asset_type,sector,indices) VALUES(?,?,?,?)
+                            ON CONFLICT(symbol) DO UPDATE SET asset_type=excluded.asset_type,sector=excluded.sector,indices=excluded.indices""",
+                            [(str(r.symbol).upper(),"STOCK",str(r.sector),str(r.indices)) for r in filtered_sector.itertuples(index=False)])
+                    st.success(f"Imported {len(filtered_sector):,} stocks from the selected sector(s) into Watchlist.")
+                    st.rerun()
+                if not selected_sector_names:
+                    st.info("Select one or more sectors to prepare the backtest universe.")
+            else:
+                selected_universe=eligible.iloc[0:0].copy()
         modules = st.multiselect("Modules to test",["Intraday","Swing","Option Hedging"],default=["Intraday","Swing","Option Hedging"],key="bt_modules")
         trade_allocation = st.number_input("Capital allocated per simulated trade (₹)",min_value=1000.0,value=100000.0,step=10000.0,key="bt_trade_allocation")
         st.info("Intraday and Swing are simulated from 30-minute underlying candles. Equity value converts each trade's percentage return into cash P&L using the fixed per-trade allocation above. Option Hedging produces underlying directional candidates only; option premiums, Greeks and multi-leg payoff are not simulated.")
         if scope == "All stocks in Watchlist" and selected_universe.empty:
-            st.error("No saved watchlist symbols matched the Upstox instrument master. Import stocks into Watchlist first.")
+            st.error("No saved watchlist symbols matched. Choose Import / backtest by sector to load and import NSE stocks sector-wise.")
+        if scope == "Import / backtest by sector" and selected_universe.empty:
+            st.info("Load the sector-wise NSE universe and select at least one sector before starting the backtest.")
         if st.button("Run historical replay",type="primary",use_container_width=True,key="run_historical_replay",disabled=(selected_universe.empty or not modules)):
             all_trades=[]; signal_frames=[]; summaries=[]
             jobs=[(row.label,str(row.instrument_key),module) for row in selected_universe.itertuples(index=False) for module in modules]
