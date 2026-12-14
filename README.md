@@ -56,3 +56,12 @@ The app uses SQLite at `data/paper_trader.db`. Local runs persist across restart
 ## Safety
 
 **Paper trading only.** No real-money broker order placement is implemented. Simulated fills do not model actual liquidity, slippage, margin, lot-size rules or exchange charges. Validate all strategy logic before relying on its paper results.
+
+## Machine-learning research and repeated retraining
+
+The **ML Learning Lab** restores the supplied Confluence Analyzer model families:
+14 direction classifiers (including Logistic Regression, KNN, RBF-SVM, Decision Tree, Random Forest, Extra Trees, Gradient Boosting, Histogram Gradient Boosting, AdaBoost, Gaussian Naive Bayes, LDA, QDA, MLP and SGD Modified Huber) and six high/low regressors (Random Forest, Extra Trees, Gradient Boosting, Histogram Gradient Boosting, Ridge and KNN).
+
+The classifier reports a robust median-probability ensemble and out-of-sample metrics. The regression ensemble reports high/low forecasts, MAE/RMSE and error-based stop buffers. Validation is chronological with a purged forecast-horizon gap; samples are not shuffled.
+
+When **Automatically retrain when a new bar arrives** is enabled, the page checks for new daily or 30-minute candles every five minutes while it remains open. On a new bar, models are retrained using the expanded historical dataset and a run summary is saved to SQLite. This is repeated batch retraining, not online/streaming learning. It does not guarantee better precision: monitor later out-of-sample performance and account for transaction costs, slippage and regime changes. No ML forecast directly places an order.
