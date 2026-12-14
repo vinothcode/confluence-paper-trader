@@ -65,7 +65,7 @@ def load_history(instrument_key: str, timeframe: str="1day", years: int=3, refre
         # V3 allows up to one decade per daily request and one quarter per intraday request.
         cursor=start
         while cursor<=today:
-            chunk_end=min(today,cursor+timedelta(days=365 if timeframe=="1day" else 85))
+            chunk_end=min(today,cursor+timedelta(days=3650 if timeframe=="1day" else 85))
             fresh=_request_v3(instrument_key,unit,interval,cursor,chunk_end)
             _save(instrument_key,timeframe,fresh)
             cursor=chunk_end+timedelta(days=1)
