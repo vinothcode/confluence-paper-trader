@@ -261,17 +261,26 @@ elif page == "Historical Backtest":
     if not required.issubset(master.columns):
         st.error("Upstox instrument master is missing required fields.")
     else:
+        master = master.copy()
+        master["segment_norm"] = master["segment"].astype(str).str.strip().str.upper()
+        master["type_norm"] = master["instrument_type"].astype(str).str.strip().str.upper()
+        # Accept common Upstox master variants while still limiting the universe to NSE cash equities and indices.
         eligible = master[
-            (master["segment"].astype(str).isin(["NSE_EQ","NSE_INDEX"])) &
-            (master["instrument_type"].astype(str).str.upper().isin(["EQ","INDEX"]))
+            master["segment_norm"].isin(["NSE_EQ","NSE_INDEX"]) &
+            master["instrument_key"].notna() &
+            master["trading_symbol"].notna()
         ].copy()
-        eligible["label"] = eligible["trading_symbol"].astype(str).str.upper()
-        eligible = eligible.drop_duplicates("label").sort_values("label")
+        eligible["label"] = eligible["trading_symbol"].astype(str).str.strip().str.upper()
+        eligible["match_key"] = eligible["label"].str.replace(r"(-EQ|\.NS)$","",regex=True)
+        eligible = eligible[eligible["match_key"].ne("") & eligible["match_key"].ne("NAN")]
+        eligible = eligible.drop_duplicates("match_key").sort_values("label")
         with db() as conn:
             watch = pd.read_sql_query("SELECT symbol, asset_type FROM watchlist ORDER BY symbol", conn)
-        watch["symbol"] = watch["symbol"].astype(str).str.upper()
-        watch_symbols = set(watch["symbol"])
-        watch_universe = eligible[eligible["label"].isin(watch_symbols)].copy()
+        def _symbol_key(value):
+            return str(value or "").strip().upper().replace(" ","").replace(".NS","").removesuffix("-EQ")
+        watch["match_key"] = watch["symbol"].map(_symbol_key)
+        watch_symbols = set(watch["match_key"]) - {""}
+        watch_universe = eligible[eligible["match_key"].isin(watch_symbols)].copy()
         c0,c1,c2,c3 = st.columns([1.5,1,1,1])
         scope = c0.radio("Backtest universe", ["One stock / index","All stocks in Watchlist"], horizontal=False, key="bt_scope")
         days = c1.selectbox("Historical period (days)",[30,45,60],index=2,key="bt_days")
@@ -283,7 +292,13 @@ elif page == "Historical Backtest":
         else:
             selected_universe = watch_universe
             st.caption(f"Watchlist universe: {len(watch_symbols)} saved symbols; {len(selected_universe)} matched to the current Upstox instrument master.")
-            missing = sorted(watch_symbols-set(selected_universe["label"]))
+            if watch.empty:
+                st.warning("Your watchlist is empty. Open Watchlist → Load / refresh NSE stock, sector and index lists → Import ALL NSE stocks.")
+            elif selected_universe.empty:
+                st.error("The watchlist contains symbols, but none matched. The matcher now ignores .NS / -EQ suffixes and accepts NSE_EQ master rows with valid instrument keys. Check the diagnostics below.")
+                st.write("Saved watchlist examples:", watch["symbol"].head(15).tolist())
+                st.write("Available NSE_EQ master examples:", eligible["label"].head(15).tolist())
+            missing = sorted(watch_symbols-set(selected_universe["match_key"]))
             if missing:
                 st.warning(f"{len(missing)} watchlist symbol(s) could not be mapped to an NSE equity/index instrument and will be skipped: {', '.join(missing[:20])}" + (" ..." if len(missing)>20 else ""))
         modules = st.multiselect("Modules to test",["Intraday","Swing","Option Hedging"],default=["Intraday","Swing","Option Hedging"],key="bt_modules")
