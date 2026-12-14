@@ -438,9 +438,9 @@ elif page == "Analysis Lab":
         auto_paper = st.toggle("Automatically create qualifying paper trades", value=True, key="scanner_auto_paper")
         st.caption("Position size is calculated from virtual equity × risk percentage ÷ stop distance, rounded down to the instrument lot size. Upstox margin is checked before a paper position is recorded.")
         scan_key = "fno_scan_last_results"
-        should_scan = scan_key not in st.session_state or st.session_state.get("scanner_last_run") is None
-        if should_scan:
-            should_scan = True
+        last_run = st.session_state.get("scanner_last_run")
+        elapsed = 10**9 if not last_run else (datetime.now(timezone.utc) - datetime.fromisoformat(last_run)).total_seconds()
+        should_scan = scan_key not in st.session_state or elapsed >= 300
         if st.button("Run full scan now", type="primary", use_container_width=True):
             should_scan = True
         if should_scan:
