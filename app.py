@@ -196,7 +196,7 @@ with st.sidebar:
     st.header("Workspace")
     page = st.radio(
         "Navigation",
-        ["Overview", "Paper Trade", "Open Positions", "Trade History", "Watchlist", "ML Learning Lab", "Analysis Lab", "Auto Paper Trading", "Settings"],
+        ["Overview", "Paper Trade", "Historical Backtest", "Open Positions", "Trade History", "Watchlist", "ML Learning Lab", "Analysis Lab", "Auto Paper Trading", "Settings"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -250,6 +250,107 @@ if page == "Overview":
         st.caption("No trade activity yet.")
     else:
         st.dataframe(positions_all.head(8), use_container_width=True, hide_index=True)
+
+
+elif page == "Historical Backtest":
+    st.subheader("Historical paper-strategy backtest")
+    st.caption("Replay up to the most recent 60 calendar days of Upstox historical 30-minute candles. This page does not create live positions or send broker orders.")
+    from backtest_engine import replay, metrics
+    master = instrument_master()
+    required = {"segment","instrument_type","trading_symbol","instrument_key"}
+    if not required.issubset(master.columns):
+        st.error("Upstox instrument master is missing required fields.")
+    else:
+        eligible = master[
+            (master["segment"].astype(str).isin(["NSE_EQ","NSE_INDEX"])) &
+            (master["instrument_type"].astype(str).str.upper().isin(["EQ","INDEX"]))
+        ].copy()
+        eligible["label"] = eligible["trading_symbol"].astype(str).str.upper()
+        eligible = eligible.drop_duplicates("label").sort_values("label")
+        x1,x2,x3 = st.columns([2,1,1])
+        chosen = x1.selectbox("Stock / index",eligible["label"].tolist(),key="bt_symbol")
+        days = x2.selectbox("Historical period (days)",[30,45,60],index=2,key="bt_days")
+        rr = x3.selectbox("Reward / risk", [1.5,2.0,2.5,3.0],index=1,key="bt_rr")
+        modules = st.multiselect("Modules to test",["Intraday","Swing","Option Hedging"],default=["Intraday","Swing","Option Hedging"],key="bt_modules")
+        st.info("Intraday and Swing are simulated from 30-minute underlying candles. Option Hedging produces underlying directional candidates only: historical option premiums, Greeks and multi-leg payoff data are not available in this replay.")
+        if st.button("Run historical replay",type="primary",use_container_width=True,key="run_historical_replay"):
+            match = eligible[eligible["label"]==chosen]
+            ikey = str(match.iloc[0]["instrument_key"])
+            all_trades=[]; signal_frames=[]; summaries=[]
+            bar = st.progress(0.0,text="Loading historical candles...")
+            for n,module in enumerate(modules,1):
+                try:
+                    result = replay(ikey,chosen,module,int(days),float(rr))
+                    if "error" in result:
+                        summaries.append({"module":module,"error":result["error"]})
+                    else:
+                        t = result["trades"]
+                        if not t.empty:
+                            all_trades.append(t)
+                        if not result["signals"].empty:
+                            signal_frames.append(result["signals"])
+                        m = metrics(t)
+                        summaries.append({"module":module,"bars":result["bars"],"trades":m["count"],
+                            "win_rate_%":round(m["win_rate"],2),"net_points":round(m["net_points"],2),
+                            "profit_factor":round(m["profit_factor"],2) if pd.notna(m["profit_factor"]) else 0,
+                            "max_drawdown_points":round(m["max_drawdown"],2),
+                            "data_start":result["data_start"],"data_end":result["data_end"],"note":result["note"]})
+                except Exception as exc:
+                    summaries.append({"module":module,"error":str(exc)[:250]})
+                bar.progress(n/max(len(modules),1),text=f"Completed {module} ({n}/{len(modules)})")
+            bar.empty()
+            summary_df=pd.DataFrame(summaries)
+            trades_df=pd.concat(all_trades,ignore_index=True) if all_trades else pd.DataFrame()
+            signals_df=pd.concat(signal_frames,ignore_index=True) if signal_frames else pd.DataFrame()
+            st.session_state["bt_summary"]=summary_df
+            st.session_state["bt_trades"]=trades_df
+            st.session_state["bt_signals"]=signals_df
+            # Persist completed outcomes as ML research labels; no synthetic option P&L is stored.
+            with db() as conn:
+                conn.execute("""CREATE TABLE IF NOT EXISTS historical_ml_journal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT, module TEXT, side TEXT,
+                    signal_time TEXT, entry_time TEXT, exit_time TEXT, entry REAL, stop REAL,
+                    target REAL, exit REAL, exit_reason TEXT, pnl_points REAL, return_pct REAL,
+                    bars_held INTEGER, ema20 REAL, ema50 REAL, atr14 REAL, breakout_level REAL,
+                    recorded_at TEXT)""")
+                if not trades_df.empty:
+                    now=datetime.now(timezone.utc).isoformat()
+                    rows=[]
+                    for r in trades_df.to_dict("records"):
+                        rows.append((r.get("symbol"),r.get("module"),r.get("side"),r.get("signal_time"),
+                            r.get("entry_time"),r.get("exit_time"),r.get("entry"),r.get("stop"),r.get("target"),
+                            r.get("exit"),r.get("exit_reason"),r.get("pnl_points"),r.get("return_pct"),
+                            r.get("bars_held"),r.get("ema20"),r.get("ema50"),r.get("atr14"),
+                            r.get("breakout_level"),now))
+                    conn.executemany("""INSERT INTO historical_ml_journal
+                        (symbol,module,side,signal_time,entry_time,exit_time,entry,stop,target,exit,
+                         exit_reason,pnl_points,return_pct,bars_held,ema20,ema50,atr14,breakout_level,recorded_at)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",rows)
+        summary_df=st.session_state.get("bt_summary",pd.DataFrame())
+        trades_df=st.session_state.get("bt_trades",pd.DataFrame())
+        signals_df=st.session_state.get("bt_signals",pd.DataFrame())
+        if not summary_df.empty:
+            st.markdown("#### Module performance")
+            st.dataframe(summary_df,use_container_width=True,hide_index=True)
+        if not trades_df.empty:
+            st.markdown("#### Historical simulated trades")
+            st.dataframe(trades_df,use_container_width=True,hide_index=True)
+            st.download_button("Download historical trade results CSV",trades_df.to_csv(index=False).encode("utf-8"),"historical_backtest_trades.csv","text/csv")
+            curve=trades_df.sort_values("exit_time").copy()
+            curve["cumulative_points"]=curve.groupby("module")["pnl_points"].cumsum()
+            fig=px.line(curve,x="exit_time",y="cumulative_points",color="module",title="Cumulative simulated P&L (points)")
+            st.plotly_chart(fig,use_container_width=True)
+            st.success(f"Recorded {len(trades_df)} completed historical trade outcomes in the ML research journal.")
+        else:
+            st.info("No completed Intraday/Swing trades were generated in this replay.")
+        if not signals_df.empty:
+            st.markdown("#### Option-hedging underlying candidates (not option trades)")
+            st.dataframe(signals_df,use_container_width=True,hide_index=True)
+            st.download_button("Download option candidate signals CSV",signals_df.to_csv(index=False).encode("utf-8"),"historical_option_underlying_candidates.csv","text/csv")
+        with db() as conn:
+            journal_count=conn.execute("SELECT COUNT(*) FROM historical_ml_journal").fetchone()[0] if conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='historical_ml_journal'").fetchone() else 0
+        st.caption(f"Completed historical outcomes stored for future ML research: {journal_count}. SQLite persistence depends on the hosting environment; use managed persistent storage for long-term retention.")
+    st.warning("Backtest assumptions: entries at the next 30-minute candle open; stop is checked before target if both occur in one candle; transaction costs, slippage, market impact and futures rollover are not included. This is a baseline replay, not a validated profitability claim.")
 
 
 elif page == "Paper Trade":
