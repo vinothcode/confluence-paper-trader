@@ -858,6 +858,19 @@ elif page == "ML Learning Lab":
     except Exception as exc:
         st.error("Could not load the ML training universe: "+str(exc))
     st.warning("This is repeated batch fitting when you run it, not online learning. Batch runs can be lengthy and API-rate-limited. Retraining does not guarantee higher precision; compare later unseen results after costs and slippage. All outputs are research estimates; no broker orders or automatic paper trades are created.")
+    st.markdown("#### Historical backtest outcomes available for ML research")
+    with db() as conn:
+        journal_exists=conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='historical_ml_journal'").fetchone()
+        if journal_exists:
+            journal=pd.read_sql_query("SELECT * FROM historical_ml_journal ORDER BY id DESC LIMIT 500",conn)
+        else:
+            journal=pd.DataFrame()
+    if journal.empty:
+        st.info("No historical backtest outcomes recorded yet. Run Historical Backtest first.")
+    else:
+        st.metric("Stored labelled outcomes (latest 500 shown)",len(journal))
+        st.dataframe(journal,use_container_width=True,hide_index=True)
+        st.download_button("Download ML outcome journal CSV",journal.to_csv(index=False).encode("utf-8"),"historical_ml_outcomes.csv","text/csv")
 
 
 elif page == "Analysis Lab":
