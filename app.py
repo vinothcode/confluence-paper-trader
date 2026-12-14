@@ -526,7 +526,11 @@ elif page == "ML Learning Lab":
         with st.spinner("Loading NSE index constituents and current F&O underlyings..."):
             universe, source_notes = load_nse_universe()
             fno = fno_universe()
-        fno_symbols = set(fno["name"].astype(str).str.upper()) if not fno.empty else set()
+        fno_underlying_keys = set(fno["underlying_key"].dropna().astype(str)) if not fno.empty and "underlying_key" in fno.columns else set()
+        fno_symbols = set(eq.loc[eq["instrument_key"].astype(str).isin(fno_underlying_keys),"symbol"])
+        if not fno_symbols and not fno.empty:
+            # Fallback for instrument-master versions where underlying_key is absent.
+            fno_symbols = set(fno.get("trading_symbol",pd.Series(dtype=str)).astype(str).str.upper().str.extract(r"^([A-Z0-9&-]+)")[0].dropna())
         members = {name: set() for name in universe["symbol"]}
         for row in universe.itertuples(index=False):
             for name in str(row.indices).split("|"):
