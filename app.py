@@ -19,7 +19,7 @@ except ImportError:
     AUTO_REFRESH_AVAILABLE = False
     def st_autorefresh(*args, **kwargs):
         return 0
-from scanner_engine import scan_universe, token_value
+from scanner_engine import scan_universe, token_value, instrument_master, candles
 
 APP_DIR = Path(__file__).resolve().parent
 load_dotenv(APP_DIR / ".env")
@@ -196,7 +196,7 @@ with st.sidebar:
     st.header("Workspace")
     page = st.radio(
         "Navigation",
-        ["Overview", "Paper Trade", "Open Positions", "Trade History", "Watchlist", "Analysis Lab", "Auto Paper Trading", "Settings"],
+        ["Overview", "Paper Trade", "Open Positions", "Trade History", "Watchlist", "ML Learning Lab", "Analysis Lab", "Auto Paper Trading", "Settings"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -494,6 +494,126 @@ elif page == "Watchlist":
             with db() as conn:
                 conn.execute("DELETE FROM watchlist WHERE symbol=?", (remove,))
             st.rerun()
+
+elif page == "ML Learning Lab":
+    st.subheader("Machine-learning research and repeated retraining")
+    st.caption("Restored classifier and regression families from the supplied Confluence Analyzer source. Retraining is repeated when a newer market-data bar arrives; this is periodic batch retraining, not online learning.")
+    from ml_analysis import compare_models, forecast_price_levels
+
+    with db() as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS ml_training_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,
+            horizon INTEGER NOT NULL, last_bar TEXT NOT NULL, trained_at TEXT NOT NULL,
+            training_samples INTEGER, holdout_samples INTEGER, best_model TEXT,
+            balanced_accuracy REAL, ensemble_probability_up REAL,
+            forecast_low REAL, forecast_high REAL)""")
+        wl = pd.read_sql_query("SELECT symbol FROM watchlist ORDER BY symbol", conn)
+    try:
+        master = instrument_master()
+        if not {"segment","instrument_type","trading_symbol","instrument_key"}.issubset(master.columns):
+            raise RuntimeError("Upstox instrument master is missing the required symbol/key fields.")
+        eligible = master[
+            (master["segment"].astype(str).isin(["NSE_EQ","NSE_INDEX"])) &
+            (master["instrument_type"].astype(str).str.upper().isin(["EQ","INDEX"]))
+        ].copy()
+        eligible["symbol"] = eligible["trading_symbol"].astype(str).str.upper()
+        eligible = eligible.drop_duplicates("symbol").sort_values("symbol")
+        symbols = sorted(set(eligible["symbol"]) | (set(wl["symbol"].astype(str).str.upper()) if not wl.empty else set()))
+        if not symbols:
+            st.warning("No eligible NSE instruments were found in the Upstox instrument master.")
+        else:
+            x1,x2,x3 = st.columns([2,1,1])
+            symbol = x1.selectbox("Stock / index", symbols, key="ml_symbol")
+            timeframe = x2.selectbox("Training timeframe", ["Daily","30-minute"], key="ml_timeframe")
+            horizon = x3.number_input("Forecast horizon (bars)", min_value=1, max_value=10, value=1, step=1, key="ml_horizon")
+            auto_retrain = st.toggle("Automatically retrain when a new bar arrives", value=True, key="ml_auto_retrain")
+            if AUTO_REFRESH_AVAILABLE and auto_retrain:
+                st_autorefresh(interval=300000, key="ml_learning_refresh")
+                st.caption("This page checks for new data every five minutes while open.")
+            match = eligible[eligible["symbol"] == symbol]
+            if match.empty:
+                st.error("The selected symbol is not available in the current Upstox NSE equity/index instrument master.")
+            else:
+                instrument_key = str(match.iloc[0]["instrument_key"])
+                interval = "day" if timeframe == "Daily" else "30minute"
+                try:
+                    bars = candles(instrument_key, interval)
+                    if bars.empty:
+                        st.warning("No historical candles returned for this instrument.")
+                    else:
+                        last_bar = str(bars.iloc[-1]["timestamp"])
+                        with db() as conn:
+                            previous = conn.execute("""SELECT last_bar FROM ml_training_runs
+                                WHERE symbol=? AND timeframe=? AND horizon=? ORDER BY id DESC LIMIT 1""",
+                                (symbol,timeframe,int(horizon))).fetchone()
+                        state_key = f"ml_result_{symbol}_{timeframe}_{int(horizon)}"
+                        previous_bar = previous["last_bar"] if previous else None
+                        new_bar = previous_bar != last_bar
+                        force = st.button("Train / retrain models now", type="primary", use_container_width=True)
+                        should_train = force or (auto_retrain and new_bar and len(bars) >= 130)
+                        if should_train:
+                            with st.spinner(f"Training 14 classifiers and 6 price-forecast models for {symbol}..."):
+                                cls = compare_models(bars, int(horizon))
+                                reg = forecast_price_levels(bars, int(horizon))
+                                st.session_state[state_key] = {"classifier":cls,"regression":reg,"last_bar":last_bar}
+                                if "error" not in cls and "error" not in reg:
+                                    best = cls["models"][1] if len(cls["models"]) > 1 else cls["models"][0]
+                                    ens = cls["models"][0]
+                                    forecast = reg["ensemble"]
+                                    with db() as conn:
+                                        conn.execute("""INSERT INTO ml_training_runs
+                                            (symbol,timeframe,horizon,last_bar,trained_at,training_samples,holdout_samples,
+                                             best_model,balanced_accuracy,ensemble_probability_up,forecast_low,forecast_high)
+                                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                            (symbol,timeframe,int(horizon),last_bar,datetime.now(timezone.utc).isoformat(),
+                                             int(cls["training_samples"]),int(cls["holdout_samples"]),best["method"],
+                                             float(best["balanced_accuracy"]),float(ens["probability_up"]),
+                                             float(forecast["forecast_low"]),float(forecast["forecast_high"])))
+                        result = st.session_state.get(state_key)
+                        if result:
+                            cls=result["classifier"]; reg=result["regression"]
+                            st.caption(f"Last model training bar: {result['last_bar']} · Latest available candle: {last_bar}")
+                            if "error" in cls:
+                                st.error(cls["error"])
+                            else:
+                                ens=cls["models"][0]; best=cls["models"][1] if len(cls["models"])>1 else ens
+                                m1,m2,m3,m4=st.columns(4)
+                                m1.metric("Ensemble direction",ens["direction"])
+                                m2.metric("Ensemble probability UP",f"{ens['probability_up']*100:.1f}%")
+                                m3.metric("Holdout balanced accuracy",f"{ens['balanced_accuracy']*100:.1f}%")
+                                m4.metric("Best individual model",best["method"])
+                                st.markdown("#### Classifier comparison")
+                                show=pd.DataFrame([{k:r.get(k) for k in ["method","direction","probability_up","accuracy","balanced_accuracy","precision","recall","f1","mcc","brier","auc"]} for r in cls["models"]])
+                                st.dataframe(show,use_container_width=True,hide_index=True)
+                                st.caption(cls.get("validation","Chronological validation."))
+                            if "error" in reg:
+                                st.error(reg["error"])
+                            else:
+                                f=reg["ensemble"]
+                                st.markdown("#### High / low forecast ensemble")
+                                z1,z2,z3,z4=st.columns(4)
+                                z1.metric("Forecast low",fmt_money(f["forecast_low"]))
+                                z2.metric("Forecast high",fmt_money(f["forecast_high"]))
+                                z3.metric("Low MAE",fmt_money(f["low_mae"]))
+                                z4.metric("High MAE",fmt_money(f["high_mae"]))
+                                st.dataframe(pd.DataFrame(reg["models"]),use_container_width=True,hide_index=True)
+                                st.caption("Forecast levels are model estimates. They are not validated trade instructions.")
+                        elif not should_train:
+                            st.info("No stored model result in this browser session yet. Click Train / retrain models now to create the first run.")
+                        if not auto_retrain and not force:
+                            st.caption("Automatic retraining is off. Use the manual button when you want to train again.")
+                except Exception as exc:
+                    st.error("ML data/training error: " + str(exc))
+        with db() as conn:
+            history = pd.read_sql_query("SELECT * FROM ml_training_runs ORDER BY id DESC LIMIT 30", conn)
+        st.markdown("#### Persistent retraining history")
+        if history.empty:
+            st.info("No model training runs recorded yet.")
+        else:
+            st.dataframe(history,use_container_width=True,hide_index=True)
+    except Exception as exc:
+        st.error("Could not load the ML instrument universe: " + str(exc))
+    st.warning("Repeated retraining does not guarantee higher precision. The app records out-of-sample metrics so performance can be monitored; a model should be trusted only if it improves on later unseen data after costs and slippage.")
 
 elif page == "Analysis Lab":
     st.subheader("Automatic NSE F&O Scanner")
