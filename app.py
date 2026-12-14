@@ -80,8 +80,15 @@ def init_db() -> None:
         conn.execute("""
         CREATE TABLE IF NOT EXISTS watchlist (
             symbol TEXT PRIMARY KEY,
-            asset_type TEXT NOT NULL
+            asset_type TEXT NOT NULL,
+            sector TEXT DEFAULT 'Unclassified',
+            indices TEXT DEFAULT ''
         )""")
+        watch_cols = {row["name"] for row in conn.execute("PRAGMA table_info(watchlist)").fetchall()}
+        if "sector" not in watch_cols:
+            conn.execute("ALTER TABLE watchlist ADD COLUMN sector TEXT DEFAULT 'Unclassified'")
+        if "indices" not in watch_cols:
+            conn.execute("ALTER TABLE watchlist ADD COLUMN indices TEXT DEFAULT ''")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('starting_capital','1000000')")
 
         # Safe additive migrations for existing SQLite installations.
@@ -403,22 +410,89 @@ elif page == "Trade History":
             st.download_button("Download trade ledger CSV", df.to_csv(index=False).encode("utf-8"), "paper_trade_ledger.csv", "text/csv")
 
 elif page == "Watchlist":
-    st.subheader("Instrument watchlist")
+    st.subheader("NSE stock and index watchlist")
+    st.caption("Import the NSE equity universe, then organize it by sector and index membership. Data is sourced from the public Upstox instrument master and Nifty Indices constituent CSVs; sector labels are available where the Nifty 500 constituent file provides them.")
+    from watchlist_universe import load_nse_universe
+
+    with st.expander("Import complete NSE stock universe", expanded=True):
+        if st.button("Load / refresh NSE stock, sector and index lists", type="primary", use_container_width=True):
+            with st.spinner("Downloading NSE equity master and index constituent lists..."):
+                try:
+                    universe, import_notes = load_nse_universe()
+                    st.session_state["watchlist_universe"] = universe
+                    st.session_state["watchlist_import_notes"] = import_notes
+                    st.success(f"Loaded {len(universe):,} NSE equity symbols.")
+                except Exception as exc:
+                    st.error("Could not load the NSE universe: " + str(exc))
+        universe = st.session_state.get("watchlist_universe")
+        if universe is not None:
+            notes = st.session_state.get("watchlist_import_notes", [])
+            if notes:
+                st.caption("Source notes: " + " · ".join(notes))
+            st.metric("Available NSE equity symbols", f"{len(universe):,}")
+            sectors = sorted(x for x in universe["sector"].dropna().unique().tolist() if x)
+            index_values = sorted({name for value in universe["indices"].fillna("") for name in str(value).split("|") if name})
+            s1, s2 = st.columns(2)
+            selected_sectors = s1.multiselect("Filter by sector", sectors, key="watch_import_sectors")
+            selected_indices = s2.multiselect("Filter by index", index_values, key="watch_import_indices")
+            filtered = universe.copy()
+            if selected_sectors:
+                filtered = filtered[filtered["sector"].isin(selected_sectors)]
+            if selected_indices:
+                filtered = filtered[filtered["indices"].apply(lambda value: any(x in str(value).split("|") for x in selected_indices))]
+            st.caption(f"{len(filtered):,} symbol(s) match the selected sector/index filters.")
+            st.dataframe(filtered[["symbol","sector","indices"]].head(100), use_container_width=True, hide_index=True)
+            b1, b2, b3 = st.columns(3)
+            if b1.button("Import filtered stocks", disabled=filtered.empty, use_container_width=True):
+                with db() as conn:
+                    conn.executemany("""INSERT INTO watchlist(symbol,asset_type,sector,indices) VALUES(?,?,?,?)
+                        ON CONFLICT(symbol) DO UPDATE SET asset_type=excluded.asset_type,sector=excluded.sector,indices=excluded.indices""",
+                        [(r.symbol,"STOCK",r.sector,r.indices) for r in filtered.itertuples(index=False)])
+                st.success(f"Imported {len(filtered):,} filtered stocks into the watchlist.")
+                st.rerun()
+            if b2.button("Import ALL NSE stocks", use_container_width=True):
+                with db() as conn:
+                    conn.executemany("""INSERT INTO watchlist(symbol,asset_type,sector,indices) VALUES(?,?,?,?)
+                        ON CONFLICT(symbol) DO UPDATE SET asset_type=excluded.asset_type,sector=excluded.sector,indices=excluded.indices""",
+                        [(r.symbol,"STOCK",r.sector,r.indices) for r in universe.itertuples(index=False)])
+                st.success(f"Imported all {len(universe):,} NSE stocks.")
+                st.rerun()
+            if b3.button("Clear filters", use_container_width=True):
+                st.session_state["watch_import_sectors"] = []
+                st.session_state["watch_import_indices"] = []
+                st.rerun()
+
+    st.divider()
+    st.markdown("#### Add an instrument manually")
     with st.form("watch_add", clear_on_submit=True):
-        x, y = st.columns([2,1])
+        x, y, z = st.columns([2,1,2])
         watch_symbol = x.text_input("Symbol", placeholder="e.g. ABB / BANKNIFTY").strip().upper()
         watch_type = y.selectbox("Type", ["STOCK","INDEX"])
+        watch_sector = z.text_input("Sector (optional)", placeholder="e.g. Banking")
         add = st.form_submit_button("Add instrument")
         if add and watch_symbol:
             with db() as conn:
-                conn.execute("INSERT OR REPLACE INTO watchlist(symbol,asset_type) VALUES(?,?)", (watch_symbol,watch_type))
+                conn.execute("""INSERT INTO watchlist(symbol,asset_type,sector,indices) VALUES(?,?,?,?)
+                    ON CONFLICT(symbol) DO UPDATE SET asset_type=excluded.asset_type,sector=excluded.sector""",
+                    (watch_symbol,watch_type,watch_sector or "Unclassified",""))
             st.rerun()
+
     with db() as conn:
-        watch = pd.read_sql_query("SELECT * FROM watchlist ORDER BY asset_type,symbol", conn)
+        watch = pd.read_sql_query("SELECT * FROM watchlist ORDER BY asset_type,sector,symbol", conn)
     if watch.empty:
-        st.info("Add stocks and indices to build your scanner universe.")
+        st.info("Load the NSE universe and import all stocks or a selected sector/index.")
     else:
-        st.dataframe(watch, use_container_width=True, hide_index=True)
+        st.metric("Watchlist instruments", f"{len(watch):,}")
+        f1, f2 = st.columns(2)
+        sector_filter = f1.selectbox("View sector", ["All sectors"] + sorted(watch["sector"].fillna("Unclassified").unique().tolist()))
+        index_filter = f2.selectbox("View index", ["All indices"] + sorted({v for x in watch["indices"].fillna("") for v in str(x).split("|") if v}))
+        view = watch.copy()
+        if sector_filter != "All sectors":
+            view = view[view["sector"].fillna("Unclassified") == sector_filter]
+        if index_filter != "All indices":
+            view = view[view["indices"].apply(lambda x: index_filter in str(x).split("|"))]
+        st.dataframe(view, use_container_width=True, hide_index=True)
+        st.download_button("Download watchlist CSV", view.to_csv(index=False).encode("utf-8"), "nse_watchlist.csv", "text/csv")
         remove = st.selectbox("Remove symbol", [""] + watch["symbol"].tolist())
         if st.button("Remove selected", disabled=not remove):
             with db() as conn:
