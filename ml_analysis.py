@@ -10,7 +10,7 @@ def _features(frame):
         d[n]=pd.to_numeric(d[cols[n]],errors="coerce") if n in cols else np.nan
     c=d.close.replace(0,np.nan); r=c.pct_change(); x=pd.DataFrame(index=d.index)
     for lag in (1,2,3,5,10): x[f"return_{lag}"]=c.pct_change(lag)
-    x["candle_body"]=(d.open-d.close)/c; x["high_low_range"]=(d.high-d.low)/c
+    x["candle_body"]=(d.close-d.open)/c; x["high_low_range"]=(d.high-d.low)/c
     for w in (5,10,20):
         x[f"return_mean_{w}"]=r.rolling(w,min_periods=w).mean()
         x[f"return_volatility_{w}"]=r.rolling(w,min_periods=w).std()
