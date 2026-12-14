@@ -550,7 +550,7 @@ elif page == "ML Learning Lab":
                         previous_bar = previous["last_bar"] if previous else None
                         new_bar = previous_bar != last_bar
                         force = st.button("Train / retrain models now", type="primary", use_container_width=True)
-                        should_train = force or (auto_retrain and new_bar and len(bars) >= 130)
+                        should_train = force or (auto_retrain and (new_bar or state_key not in st.session_state) and len(bars) >= 130)
                         if should_train:
                             with st.spinner(f"Training 14 classifiers and 6 price-forecast models for {symbol}..."):
                                 cls = compare_models(bars, int(horizon))
