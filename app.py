@@ -12,7 +12,13 @@ import plotly.express as px
 import requests
 from dotenv import load_dotenv
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
+try:
+    from streamlit_autorefresh import st_autorefresh
+    AUTO_REFRESH_AVAILABLE = True
+except ImportError:
+    AUTO_REFRESH_AVAILABLE = False
+    def st_autorefresh(*args, **kwargs):
+        return 0
 from scanner_engine import scan_universe, token_value
 
 APP_DIR = Path(__file__).resolve().parent
@@ -426,8 +432,11 @@ elif page == "Analysis Lab":
         st.error("Configure UPSTOX_ACCESS_TOKEN in Streamlit Secrets before starting the scanner.")
         st.code('UPSTOX_ACCESS_TOKEN = "your_token_here"', language="toml")
     else:
-        st_autorefresh(interval=300000, key="fno_scanner_refresh")
-        st.info("Opening this page starts a fresh scan. The page refreshes every five minutes while it remains open.")
+        if AUTO_REFRESH_AVAILABLE:
+            st_autorefresh(interval=300000, key="fno_scanner_refresh")
+            st.info("Opening this page starts a fresh scan. The page refreshes every five minutes while it remains open.")
+        else:
+            st.warning("The auto-refresh package has not loaded. The scanner will still run when opened or when you click Run full scan now. Restart/redeploy the app to install streamlit-autorefresh from requirements.txt.")
         c1, c2, c3 = st.columns(3)
         with c1:
             risk_pct = st.number_input("Risk per trade (%)", 0.1, 2.0, 0.5, 0.1, key="scanner_risk")
