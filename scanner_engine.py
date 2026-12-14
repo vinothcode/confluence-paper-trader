@@ -88,7 +88,10 @@ def ema(series, period):
 
 def analyse_instrument(row):
     key = str(row["instrument_key"])
-    daily = candles(key, "day")
+    # Three-year daily structure is cached locally and refreshed incrementally.
+    from history_store import load_history
+    from confluence_engine import analyse_confluence
+    daily = load_history(key, "1day", years=3, refresh=True)
     thirty = candles(key, "30minute")
     one = candles(key, "1minute", intraday=True)
     if min(len(daily), len(thirty), len(one)) < 30:
@@ -109,11 +112,18 @@ def analyse_instrument(row):
     atr = float(tr.rolling(14).mean().iloc[-1])
     if not atr or pd.isna(atr) or atr <= 0:
         raise ValueError("ATR unavailable.")
+    structure = analyse_confluence(daily)
     side = "LONG" if five_bias == "BULLISH" else "SHORT"
+    if structure.get("direction") == "BULLISH":
+        side = "LONG"
+    elif structure.get("direction") == "BEARISH":
+        side = "SHORT"
     aligned = [daily_bias, thirty_bias, hourly_bias, fifteen_bias, five_bias]
     same = sum(x == side for x in aligned)
     breakout = float(last.close) > float(previous.high.max()) if side == "LONG" else float(last.close) < float(previous.low.min())
-    score = 50 + same * 8 + (8 if breakout else 0)
+    score = 35 + same * 5 + (8 if breakout else 0)
+    score += int(structure.get("confluence_score", 0) * 0.25)
+    score = min(score, 98)
     entry = float(last.close)
     stop = entry - 1.5*atr if side == "LONG" else entry + 1.5*atr
     target = entry + 3*atr if side == "LONG" else entry - 3*atr
@@ -125,6 +135,14 @@ def analyse_instrument(row):
         "15m": fifteen_bias, "5m": five_bias, "breakout": bool(breakout),
         "lot_size": max(lot, 1), "expiry": str(row.get("expiry", "")),
         "last_candle": str(last.name),
+        "structure_direction": structure.get("direction", "NEUTRAL"),
+        "smc_bos": structure.get("bos", "NONE"),
+        "liquidity_sweep": structure.get("liquidity_sweep", "NONE"),
+        "elliott_context": structure.get("elliott_context", "UNCLEAR"),
+        "harmonic_patterns": ", ".join(p.get("pattern", "") for p in structure.get("harmonic_patterns", [])) or "None",
+        "demand_zone": (f'{structure["nearest_demand"]["low"]:.2f}-{structure["nearest_demand"]["high"]:.2f}' if structure.get("nearest_demand") else "None"),
+        "supply_zone": (f'{structure["nearest_supply"]["low"]:.2f}-{structure["nearest_supply"]["high"]:.2f}' if structure.get("nearest_supply") else "None"),
+        "structure_score": int(structure.get("confluence_score", 0)),
     }
 
 
