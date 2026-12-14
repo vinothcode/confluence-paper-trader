@@ -22,13 +22,13 @@ A Streamlit-based **paper trading** workspace for NSE F&O stocks and indices. It
 
 ## Important integration status
 
-The repository currently contains the original starter application plus the Auto Paper Trading page. The uploaded Confluence Analyzer v3.5.9 source modules (such as `advanced_analysis.py`, `fno_scanner.py`, `greeks.py`, `mtf_charts.py` and related modules) are **not yet present in this repository**. Therefore, the Auto Paper Trading page currently accepts a validated signal manually; it is not yet connected to live SMC/Elliott/MTF/options recommendations.
+The repository includes an Upstox-powered F&O scanner module (`scanner_engine.py`) and an Analysis Lab page that scans the current NSE F&O futures universe when opened and refreshes its scan every five minutes while the page remains open. It uses Upstox's instrument master, daily/30-minute historical candles and current-session 1-minute candles; it derives 5m/15m/1h aggregates and displays a transparent EMA-alignment/breakout score. It can size and create paper futures positions using a configurable risk percentage and Upstox margin validation. This is a preliminary technical scanner, not the original Confluence Analyzer v3.5.9 engine: Elliott Wave, SMC event detection and options-chain/Greeks-based selection are not yet implemented. Options auto-selection is explicitly disabled until live option-chain and Greeks data are connected.
 
 Intraday and Swing positions can be recorded with their own trade-type labels. Option hedges are stored as linked option legs; each leg's premium is marked separately. Combined strategy payoff, margin, Greeks and automatic multi-leg exit coordination are not yet implemented.
 
 Margin checks require an exact Upstox `instrument_key` for every instrument and a valid `UPSTOX_ACCESS_TOKEN` in `.env` or Streamlit Secrets. The app sends only the margin-calculation request; it does not place, modify or cancel broker orders. The Upstox API supports up to 20 instruments per margin request and requires quantities to be valid multiples of the instrument lot size.
 
-The current auto-exit monitor is event-driven by a submitted reference price. It is not a continuously running background service or a live quote feed.
+The scanner's five-minute refresh is browser-session dependent; closing the page stops scanning. Automatic live-quote exit monitoring and a persistent background worker are not yet implemented. Scanner-created positions are paper only.
 
 ## Run locally
 
