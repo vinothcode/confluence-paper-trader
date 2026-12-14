@@ -10,9 +10,11 @@ from uuid import uuid4
 import pandas as pd
 import plotly.express as px
 import requests
+from dotenv import load_dotenv
 import streamlit as st
 
 APP_DIR = Path(__file__).resolve().parent
+load_dotenv(APP_DIR / ".env")
 DATA_DIR = APP_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
 DB_PATH = DATA_DIR / "paper_trader.db"
@@ -163,9 +165,12 @@ def margin_reserved(trade_type):
 
 def margin_allowed(trade_type, required):
     allocation = allocation_value(trade_type)
+    defaults = {"Intraday": 100000, "Swing": 150000, "Option Hedging": 250000}
+    per_trade_key = "per_trade_" + trade_type.lower().replace(" ", "_")
+    per_trade_cap = float(setting(per_trade_key, str(defaults[trade_type])))
     used = margin_reserved(trade_type)
     remaining = max(0, allocation - used)
-    return required <= remaining, allocation, used, remaining
+    return required <= remaining and required <= per_trade_cap, allocation, used, remaining, per_trade_cap
 
 
 init_db()
@@ -265,7 +270,7 @@ elif page == "Paper Trade":
                         result=upstox_margin([{"instrument_key":instrument_key.strip(),"quantity":int(quantity),
                             "transaction_type":"BUY" if side=="LONG" else "SELL","product":product_code,"price":float(entry)}])
                         required=float(result["final_margin"])
-                        allowed,alloc,used,remaining=margin_allowed(trade_type,required)
+                        allowed,alloc,used,remaining,per_trade_cap=margin_allowed(trade_type,required)
                         st.session_state["last_margin_result"]=result
                         st.metric("Upstox final margin",fmt_money(required))
                         if not allowed:
@@ -319,7 +324,7 @@ elif page == "Paper Trade":
                                 for leg_side,right,strike,premium,lots,key in legs]
                         result=upstox_margin(basket)
                         required=float(result["final_margin"])
-                        allowed,alloc,used,remaining=margin_allowed("Option Hedging",required)
+                        allowed,alloc,used,remaining,per_trade_cap=margin_allowed("Option Hedging",required)
                         st.session_state["last_margin_result"]=result
                         st.metric("Basket margin before benefit",fmt_money(float(result["required_margin"])))
                         st.metric("Final basket margin after benefit",fmt_money(required))
@@ -516,10 +521,15 @@ elif page == "Settings":
         current_alloc = float(setting(setting_key, str(default_alloc)))
         alloc = st.number_input(trade_label + " allocation (₹)", min_value=0.0, value=current_alloc, step=10000.0, key="ui_" + setting_key)
         used = margin_reserved(trade_label)
-        st.caption("Reserved: " + fmt_money(used) + " | Remaining: " + fmt_money(max(0, alloc-used)))
+        per_trade_key = "per_trade_" + trade_label.lower().replace(" ", "_")
+        per_defaults = {"Intraday":100000,"Swing":150000,"Option Hedging":250000}
+        per_trade_cap = st.number_input(trade_label + " maximum margin per trade (₹)", min_value=0.0,
+            value=float(setting(per_trade_key,str(per_defaults[trade_label]))), step=5000.0, key="ui_" + per_trade_key)
+        st.caption("Reserved: " + fmt_money(used) + " | Remaining category budget: " + fmt_money(max(0, alloc-used)))
         if st.button("Save " + trade_label + " allocation", key="save_" + setting_key):
             set_setting(setting_key, str(alloc))
-            st.success(trade_label + " allocation saved.")
+            set_setting(per_trade_key, str(per_trade_cap))
+            st.success(trade_label + " allocation and per-trade cap saved.")
             st.rerun()
     st.divider()
     st.markdown("#### Market-data connection")
