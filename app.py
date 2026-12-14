@@ -838,7 +838,7 @@ elif page == "ML Learning Lab":
         universe_choice = c1.selectbox("Training universe", [
             "Single instrument","All NSE stocks","NSE F&O stocks","NIFTY Midcap 50 + stocks",
             "NIFTY Midcap 100 + stocks","NIFTY Midcap 150 + stocks",
-            "NIFTY 50 + stocks","BANKNIFTY + stocks"
+            "NIFTY 50 + stocks","BANKNIFTY + stocks","Sector trend filtered stocks"
         ], key="ml_universe_choice")
         timeframe = c2.selectbox("Timeframe",["Daily","30-minute"],key="ml_batch_timeframe")
         horizon = c3.number_input("Forecast horizon (bars)",1,10,1,key="ml_batch_horizon")
@@ -849,6 +849,73 @@ elif page == "ML Learning Lab":
             available = pd.concat([eq[["symbol"]],idx[["symbol"]]],ignore_index=True).drop_duplicates().sort_values("symbol")
             symbol = st.selectbox("Stock / index",available["symbol"].tolist(),key="ml_single_symbol")
             selected_symbols = [symbol]
+        elif universe_choice == "Sector trend filtered stocks":
+            st.markdown("#### Sector trend analyzer")
+            st.caption("Measures daily trend breadth for each stock in the selected NSE sector using Close > EMA20 > EMA50 (bullish) or Close < EMA20 < EMA50 (bearish), plus 20-session return. This is a screening filter, not a prediction.")
+            sector_names=sorted(x for x in universe["sector"].dropna().astype(str).unique() if x and x!="Unclassified")
+            sc1,sc2,sc3=st.columns([2,1,1])
+            chosen_sector=sc1.selectbox("Sector",sector_names,key="ml_sector_name")
+            trend_filter=sc2.selectbox("Select trend",["All","Bullish","Bearish"],key="ml_sector_trend_filter")
+            min_breadth=sc3.slider("Minimum trend breadth (%)",0,100,50,5,key="ml_sector_breadth")
+            sector_stocks=universe[universe["sector"]==chosen_sector]["symbol"].astype(str).str.upper().tolist()
+            if st.button("Analyze sector trend",type="primary",key="ml_run_sector_trend",use_container_width=True):
+                sector_rows=[]; sector_errors=[]
+                sector_progress=st.progress(0.0,text="Analyzing daily trend of sector constituents...")
+                for n,sec_sym in enumerate(sector_stocks,1):
+                    sec_key=key_map.get(sec_sym) if "key_map" in locals() else None
+                    if not sec_key:
+                        sec_match=eq.loc[eq["symbol"]==sec_sym,"instrument_key"]
+                        sec_key=str(sec_match.iloc[0]) if not sec_match.empty else None
+                    if not sec_key:
+                        sector_errors.append({"symbol":sec_sym,"reason":"No NSE equity instrument key"})
+                    else:
+                        try:
+                            hist=candles(str(sec_key),"day")
+                            close=pd.to_numeric(hist["close"],errors="coerce").dropna()
+                            if len(close)<55:
+                                raise ValueError(f"Only {len(close)} daily candles")
+                            ema20=float(close.ewm(span=20,adjust=False).mean().iloc[-1])
+                            ema50=float(close.ewm(span=50,adjust=False).mean().iloc[-1])
+                            last=float(close.iloc[-1])
+                            ret20=float((last/float(close.iloc[-21])-1)*100)
+                            trend="BULLISH" if last>ema20>ema50 else "BEARISH" if last<ema20<ema50 else "SIDEWAYS"
+                            sector_rows.append({"symbol":sec_sym,"sector":chosen_sector,"close":last,"ema20":ema20,"ema50":ema50,"return_20d_%":ret20,"trend":trend})
+                        except Exception as exc:
+                            sector_errors.append({"symbol":sec_sym,"reason":str(exc)[:180]})
+                    sector_progress.progress(n/max(len(sector_stocks),1),text=f"Analyzed {n}/{len(sector_stocks)} stocks")
+                sector_progress.empty()
+                scan_df=pd.DataFrame(sector_rows)
+                st.session_state["ml_sector_scan"]=scan_df
+                st.session_state["ml_sector_scan_errors"]=pd.DataFrame(sector_errors)
+                st.session_state["ml_sector_scan_name"]=chosen_sector
+            sector_scan=st.session_state.get("ml_sector_scan",pd.DataFrame())
+            if not sector_scan.empty and st.session_state.get("ml_sector_scan_name")==chosen_sector:
+                bullish=int((sector_scan["trend"]=="BULLISH").sum())
+                bearish=int((sector_scan["trend"]=="BEARISH").sum())
+                analyzed=len(sector_scan)
+                bullish_pct=100*bullish/max(analyzed,1)
+                bearish_pct=100*bearish/max(analyzed,1)
+                q1,q2,q3,q4=st.columns(4)
+                q1.metric("Stocks analyzed",analyzed)
+                q2.metric("Bullish breadth",f"{bullish_pct:.1f}%")
+                q3.metric("Bearish breadth",f"{bearish_pct:.1f}%")
+                q4.metric("Average 20-day return",f"{sector_scan['return_20d_%'].mean():.2f}%")
+                st.dataframe(sector_scan.sort_values("return_20d_%",ascending=False),use_container_width=True,hide_index=True)
+                if trend_filter=="Bullish":
+                    selected_symbols=sector_scan.loc[(sector_scan["trend"]=="BULLISH") & (bullish_pct>=min_breadth),"symbol"].tolist()
+                elif trend_filter=="Bearish":
+                    selected_symbols=sector_scan.loc[(sector_scan["trend"]=="BEARISH") & (bearish_pct>=min_breadth),"symbol"].tolist()
+                else:
+                    selected_symbols=sector_scan["symbol"].tolist()
+                st.caption(f"{len(selected_symbols)} stock(s) selected for ML training after applying the sector trend and breadth filters.")
+                st.download_button("Download sector trend report",sector_scan.to_csv(index=False).encode("utf-8"),"sector_trend_analysis.csv","text/csv")
+                sector_errors=st.session_state.get("ml_sector_scan_errors",pd.DataFrame())
+                if not sector_errors.empty:
+                    with st.expander(f"Sector scan errors ({len(sector_errors)})"):
+                        st.dataframe(sector_errors,use_container_width=True,hide_index=True)
+            else:
+                selected_symbols=[]
+                st.info("Click Analyze sector trend to calculate sector breadth and prepare the ML stock list.")
         else:
             if universe_choice == "All NSE stocks":
                 selected_symbols = sorted(eq["symbol"].unique())
