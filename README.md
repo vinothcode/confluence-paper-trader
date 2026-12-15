@@ -18,7 +18,6 @@ A Streamlit-based **paper trading** workspace for NSE F&O stocks and indices. It
 - Editable virtual margin pools for Intraday, Swing and Option Hedging, plus a separate maximum margin cap per trade
 - Blocks new paper entries when Upstox margin exceeds the remaining strategy allocation or per-trade cap
 - **Auto Paper Trading page** with signal validation, confluence-score threshold, risk-based quantity sizing, maximum position-value cap and duplicate-open-position prevention
-- **Intraday Strategy Research page** for NSE cash equities: caches Upstox 1-minute candles, builds 5/15-minute bars, compares six strategies with chronological out-of-sample results, realistic estimated costs and CSV exports. Research results do not create paper positions or broker orders.
 - Simulated stop-loss/target exit checks when a new reference price is submitted
 
 ## Important integration status

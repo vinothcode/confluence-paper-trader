@@ -10,14 +10,13 @@ import calendar
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
+import os
 import sqlite3
 from typing import Callable
 
 import numpy as np
 import pandas as pd
 import requests
-
-from scanner_engine import headers
 
 DB_PATH = Path(__file__).resolve().parent / "data" / "market_history.sqlite"
 STRATEGIES = ["VWAP", "ORB", "SMC", "EMA 9/20", "CPR/Camarilla", "Volume Breakout"]
@@ -29,6 +28,13 @@ SLIPPAGE_BPS_PER_SIDE = 5.0
 
 class UpstoxRateLimitError(RuntimeError):
     """Raised when the research scan reaches the Upstox historical API limit."""
+
+
+def headers() -> dict[str, str]:
+    token = os.getenv("UPSTOX_ACCESS_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("Set UPSTOX_ACCESS_TOKEN in this app's .env file before downloading history.")
+    return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
 
 
 @contextmanager
