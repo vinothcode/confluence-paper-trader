@@ -1,6 +1,6 @@
-# Intraday Strategy Research
+# AutoPulse
 
-An independent Streamlit app for researching NSE cash-equity intraday strategies with Upstox historical candles. It does not import, modify, or connect to the Confluence Paper Trader app. It creates no paper positions and sends no broker orders.
+AutoPulse is an independent Streamlit app for researching NSE cash-equity intraday strategies with Upstox historical candles. It does not import, modify, or connect to the Confluence Paper Trader app. It creates no paper positions and sends no broker orders.
 
 ## Start the app
 

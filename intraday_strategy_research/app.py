@@ -35,12 +35,12 @@ def instrument_master() -> pd.DataFrame:
 
 
 st.set_page_config(
-    page_title="Intraday Strategy Research",
+    page_title="AutoPulse",
     page_icon="📈",
     layout="wide",
 )
-st.title("📈 NSE Intraday Strategy Research")
-st.caption("Standalone research app · Upstox market data · No paper portfolio or broker order integration")
+st.title("📈 AutoPulse")
+st.caption("NSE intraday strategy research · Upstox market data · Standalone app")
 st.info("₹10,00,000 starting capital · 1% risk per trade · Completed-candle signals with next-bar-open fills. Estimated Upstox basic-plan NSE charges plus 5 bps slippage per side. This app never creates or sends orders.")
 
 try:
