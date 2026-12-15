@@ -196,7 +196,7 @@ with st.sidebar:
     st.header("Workspace")
     page = st.radio(
         "Navigation",
-        ["Overview", "Paper Trade", "Historical Backtest", "Open Positions", "Trade History", "Watchlist", "ML Learning Lab", "Analysis Lab", "Auto Paper Trading", "Settings"],
+        ["Overview", "Paper Trade", "Intraday Strategy Research", "Historical Backtest", "Open Positions", "Trade History", "Watchlist", "ML Learning Lab", "Analysis Lab", "Auto Paper Trading", "Settings"],
         label_visibility="collapsed",
     )
     st.divider()
@@ -250,6 +250,124 @@ if page == "Overview":
         st.caption("No trade activity yet.")
     else:
         st.dataframe(positions_all.head(8), use_container_width=True, hide_index=True)
+
+
+elif page == "Intraday Strategy Research":
+    st.subheader("Historical intraday strategy research")
+    st.caption("NSE cash equities · Upstox 1-minute candles aggregated locally to 5- or 15-minute bars · Research only")
+    st.info("₹10,00,000 starting capital · 1% risk per trade · Signals use completed candles and next-bar-open fills. Estimated NSE intraday charges use the Upstox basic plan plus 5 bps slippage per side. This research page never creates paper positions or sends broker orders.")
+    from strategy_research import STRATEGIES, run_universe
+
+    if not token_value():
+        st.error("Configure UPSTOX_ACCESS_TOKEN in Streamlit Secrets or .env before downloading historical candles.")
+    else:
+        master = instrument_master()
+        needed = {"segment", "instrument_type", "trading_symbol", "instrument_key"}
+        if not needed.issubset(master.columns):
+            st.error("Upstox instrument master is missing fields: " + ", ".join(sorted(needed - set(master.columns))))
+        else:
+            eligible = master[
+                master.segment.astype(str).str.strip().str.upper().eq("NSE_EQ") &
+                master.instrument_type.astype(str).str.strip().str.upper().eq("EQ") &
+                master.trading_symbol.notna() & master.instrument_key.notna()
+            ][["trading_symbol", "instrument_key"]].copy()
+            eligible["label"] = eligible.trading_symbol.astype(str).str.strip().str.upper()
+            eligible = eligible[eligible.label.ne("") & eligible.label.ne("NAN")].drop_duplicates("label").sort_values("label")
+            eligible = eligible[["label", "instrument_key"]].reset_index(drop=True)
+            with db() as conn:
+                watch = pd.read_sql_query("SELECT symbol FROM watchlist ORDER BY symbol", conn)
+            watch_symbols = set(watch.symbol.astype(str).str.strip().str.upper().str.replace(r"(-EQ|\.NS)$", "", regex=True)) if not watch.empty else set()
+            eligible["match_key"] = eligible.label.str.replace(r"(-EQ|\.NS)$", "", regex=True)
+
+            scope = st.radio("Universe", ["One stock", "All NSE stocks", "Watchlist"], horizontal=True, key="research_scope")
+            c1, c2, c3 = st.columns(3)
+            if scope == "One stock":
+                symbol = c1.selectbox("NSE stock", eligible.label.tolist(), key="research_symbol")
+                selected = eligible[eligible.label.eq(symbol)].copy()
+            elif scope == "Watchlist":
+                selected = eligible[eligible.match_key.isin(watch_symbols)].copy()
+                c1.metric("Mapped watchlist stocks", f"{len(selected):,}")
+            else:
+                selected = eligible.copy()
+                c1.metric("NSE cash equities", f"{len(selected):,}")
+
+            timeframe = c2.selectbox("Signal timeframe", ["5-minute", "15-minute"], key="research_timeframe")
+            cost_model = c3.selectbox("Costs and slippage", ["Include realistic costs", "Gross, without costs"], key="research_costs")
+            chosen_strategies = st.multiselect("Strategies", STRATEGIES, default=STRATEGIES, key="research_strategies")
+            st.caption("SMC is implemented as a close-confirmed 20-bar swing break with a directional candle body (a BOS proxy); order-block and liquidity-sweep patterns are not modelled.")
+            left, right = st.columns(2)
+            default_end = pd.Timestamp.now(tz="Asia/Kolkata").date()
+            default_start = default_end.replace(day=1)
+            start_date = left.date_input("Start date", value=default_start, min_value=datetime(2022, 1, 1).date(), max_value=default_end, key="research_start")
+            end_date = right.date_input("End date", value=default_end, min_value=datetime(2022, 1, 1).date(), max_value=default_end, key="research_end")
+            st.caption("The first run downloads 1-minute history into the persistent SQLite market cache. The first day of this month is the default start to keep whole-market scans within fewer Upstox requests. Progress and per-symbol errors are shown below. The chronological split uses the first 70% of candles for in-sample and the final 30% for out-of-sample evaluation.")
+            if scope == "All NSE stocks":
+                st.warning(f"This run will evaluate {len(selected):,} stocks × {len(chosen_strategies):,} strategies. Historical downloads are sequential and may take a while.")
+            if st.button("Run strategy research", type="primary", use_container_width=True,
+                         disabled=selected.empty or not chosen_strategies or start_date > end_date or end_date > default_end,
+                         key="run_strategy_research"):
+                summaries = []; trades = []; errors = []
+                progress = st.progress(0.0, text="Starting market-history scan…")
+                status = st.empty()
+                def update_progress(done, total, symbol, result):
+                    progress.progress(done / max(total, 1), text=f"{symbol}: {result} · {done:,}/{total:,} stocks")
+                    status.caption(f"Latest: {symbol} — {result}")
+                try:
+                    summary_df, trade_df = run_universe(selected, chosen_strategies, start_date, end_date,
+                                                        timeframe, progress=update_progress,
+                                                        costs=(cost_model == "Include realistic costs"))
+                    st.session_state["research_summary"] = summary_df
+                    st.session_state["research_trades"] = trade_df
+                except Exception as exc:
+                    errors.append(str(exc))
+                progress.empty()
+                for message in errors:
+                    st.error(message)
+
+            summary_df = st.session_state.get("research_summary", pd.DataFrame())
+            trade_df = st.session_state.get("research_trades", pd.DataFrame())
+            if not summary_df.empty:
+                st.markdown("#### Out-of-sample strategy comparison")
+                valid = summary_df[summary_df.strategy.fillna("").ne("")].copy()
+                if not valid.empty:
+                    totals = valid.groupby("strategy", as_index=False).agg(
+                        stocks_tested=("symbol", "nunique"), oos_trades=("oos_trades", "sum"),
+                        oos_win_rate_pct=("oos_win_rate_%", "mean"), oos_profit_factor=("oos_profit_factor", "mean"),
+                        oos_expectancy=("oos_expectancy", "mean"), oos_max_drawdown=("oos_max_drawdown", "mean"),
+                        oos_average_r=("oos_average_r", "mean"), oos_sharpe=("oos_sharpe", "mean"),
+                        mean_oos_net_pnl_per_stock=("oos_net_pnl", "mean"))
+                    totals["rank"] = totals.mean_oos_net_pnl_per_stock.rank(method="min", ascending=False).astype(int)
+                    totals = totals.sort_values(["rank", "strategy"])
+                    st.dataframe(totals, use_container_width=True, hide_index=True)
+                    st.download_button("Download strategy comparison CSV", totals.to_csv(index=False).encode("utf-8"),
+                                       "intraday_strategy_comparison.csv", "text/csv")
+                failed = summary_df[summary_df.error.fillna("").ne("")]
+                if not failed.empty:
+                    st.markdown("#### Download errors and data gaps")
+                    st.dataframe(failed[["symbol", "error"]], use_container_width=True, hide_index=True)
+                    st.download_button("Download scan diagnostics CSV", failed[["symbol", "error"]].to_csv(index=False).encode("utf-8"),
+                                       "intraday_strategy_scan_errors.csv", "text/csv")
+                st.markdown("#### Stock and strategy results")
+                st.dataframe(summary_df, use_container_width=True, hide_index=True)
+                st.download_button("Download stock results CSV", summary_df.to_csv(index=False).encode("utf-8"),
+                                   "intraday_strategy_stock_results.csv", "text/csv")
+            if not trade_df.empty:
+                out = trade_df[trade_df.split.eq("out_of_sample")].copy()
+                if not out.empty:
+                    out["exit_day"] = pd.to_datetime(out.exit_time, utc=True).dt.date.astype(str)
+                    daily = out.groupby(["strategy", "symbol", "exit_day"], as_index=False).net_pnl.sum()
+                    daily = daily.groupby(["strategy", "exit_day"], as_index=False).net_pnl.mean()
+                    daily["equity"] = daily.groupby("strategy").net_pnl.cumsum() + 1_000_000.0
+                    st.markdown("#### Out-of-sample equity curves")
+                    st.caption("Curves show mean per-stock daily P&L rebased to ₹10,00,000. Each stock is simulated independently; these are strategy comparisons, not a pooled portfolio allocation.")
+                    fig = px.line(daily, x="exit_day", y="equity", color="strategy", markers=False,
+                                  title="Out-of-sample average per-stock equity (₹)")
+                    fig.update_layout(yaxis_title="Equity (₹)", xaxis_title="Exit date", hovermode="x unified")
+                    st.plotly_chart(fig, use_container_width=True)
+                st.markdown("#### Simulated trades")
+                st.dataframe(trade_df, use_container_width=True, hide_index=True)
+                st.download_button("Download simulated trades CSV", trade_df.to_csv(index=False).encode("utf-8"),
+                                   "intraday_strategy_trades.csv", "text/csv")
 
 
 elif page == "Historical Backtest":
