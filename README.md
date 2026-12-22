@@ -71,7 +71,7 @@ When **Automatically retrain when a new bar arrives** is enabled, the page check
 
 The former SMC / Elliott / indicator-confluence scoring engine has been replaced as the primary signal generator by a dedicated Harmonic PRZ + Supply/Demand strategy in `confluence_engine.py` (the module filename is retained for compatibility with existing imports).
 
-- Harmonic patterns: Gartley, Bat, Alternate Bat, Butterfly, Crab, Deep Crab and AB=CD.
+- Harmonic patterns: Gartley, Bat, Alternate Bat, Butterfly, Crab, Deep Crab, 5-0 and AB=CD. Reciprocal AB=CD is used as part of 5-0 completion projection.
 - PRZ construction: XA retracement/extension, BC projection and AB=CD completion cluster.
 - Supply/demand: base-to-impulse zones, zone freshness, impulse strength and overlap.
 - Entry confirmation: latest 5-minute candle must intersect the PRZ and reject in the expected direction.
