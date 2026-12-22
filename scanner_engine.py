@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from urllib.parse import quote
 
 import pandas as pd
+import numpy as np
 import requests
 import streamlit as st
 
@@ -87,62 +88,79 @@ def ema(series, period):
 
 
 def analyse_instrument(row):
+    """Scan one NSE F&O underlying with Harmonic PRZ + supply/demand only."""
     key = str(row["instrument_key"])
-    # Three-year daily structure is cached locally and refreshed incrementally.
     from history_store import load_history
     from confluence_engine import analyse_confluence
+
     daily = load_history(key, "1day", years=3, refresh=True)
     thirty = candles(key, "30minute")
     one = candles(key, "1minute", intraday=True)
-    if min(len(daily), len(thirty), len(one)) < 30:
+    if min(len(daily), len(thirty), len(one)) < 100:
         raise ValueError("Insufficient daily, 30-minute or current-session 1-minute candles.")
-    daily_bias = "BULLISH" if ema(daily.close, 20).iloc[-1] > ema(daily.close, 50).iloc[-1] else "BEARISH"
-    thirty_bias = "BULLISH" if ema(thirty.close, 20).iloc[-1] > ema(thirty.close, 50).iloc[-1] else "BEARISH"
-    five = one.set_index("timestamp").resample("5min").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna()
-    fifteen = one.set_index("timestamp").resample("15min").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna()
-    hourly = thirty.set_index("timestamp").resample("1h").agg({"open":"first","high":"max","low":"min","close":"last","volume":"sum"}).dropna()
-    if min(len(five), len(fifteen), len(hourly)) < 20:
-        raise ValueError("Insufficient intraday history for 5m/15m/1h alignment.")
-    five_bias = "BULLISH" if ema(five.close, 9).iloc[-1] > ema(five.close, 21).iloc[-1] else "BEARISH"
-    fifteen_bias = "BULLISH" if ema(fifteen.close, 9).iloc[-1] > ema(fifteen.close, 21).iloc[-1] else "BEARISH"
-    hourly_bias = "BULLISH" if ema(hourly.close, 9).iloc[-1] > ema(hourly.close, 21).iloc[-1] else "BEARISH"
+
+    five = one.set_index("timestamp").resample("5min").agg(
+        {"open":"first","high":"max","low":"min","close":"last","volume":"sum"}
+    ).dropna()
+    if len(five) < 2:
+        raise ValueError("Insufficient completed 5-minute candles for entry confirmation.")
+
+    structure = analyse_confluence(daily, entry_frame=five)
+    best = structure.get("best_setup")
     last = five.iloc[-1]
-    previous = five.iloc[-21:-1]
-    tr = pd.concat([(daily.high-daily.low), (daily.high-daily.close.shift()).abs(), (daily.low-daily.close.shift()).abs()], axis=1).max(axis=1)
-    atr = float(tr.rolling(14).mean().iloc[-1])
-    if not atr or pd.isna(atr) or atr <= 0:
-        raise ValueError("ATR unavailable.")
-    structure = analyse_confluence(daily)
-    side = "LONG" if five_bias == "BULLISH" else "SHORT"
-    if structure.get("direction") == "BULLISH":
-        side = "LONG"
-    elif structure.get("direction") == "BEARISH":
-        side = "SHORT"
-    aligned = [daily_bias, thirty_bias, hourly_bias, fifteen_bias, five_bias]
-    same = sum(x == side for x in aligned)
-    breakout = float(last.close) > float(previous.high.max()) if side == "LONG" else float(last.close) < float(previous.low.min())
-    score = 35 + same * 5 + (8 if breakout else 0)
-    score += int(structure.get("confluence_score", 0) * 0.25)
-    score = min(score, 98)
     entry = float(last.close)
-    stop = entry - 1.5*atr if side == "LONG" else entry + 1.5*atr
-    target = entry + 3*atr if side == "LONG" else entry - 3*atr
-    lot = int(row.get("lot_size") or 1)
+    atr_frame = pd.concat([
+        daily.high-daily.low,
+        (daily.high-daily.close.shift()).abs(),
+        (daily.low-daily.close.shift()).abs()
+    ], axis=1).max(axis=1)
+    atr = float(atr_frame.rolling(14).mean().iloc[-1])
+    if not np.isfinite(atr) or atr <= 0:
+        raise ValueError("Daily ATR unavailable.")
+
+    side = "LONG" if structure.get("direction") == "BULLISH" else "SHORT" if structure.get("direction") == "BEARISH" else "NONE"
+    trade_valid = bool(structure.get("trade_valid"))
+    score = int(structure.get("confluence_score", 0))
+    if best:
+        buffer = max(atr * 0.15, entry * 0.001)
+        if side == "LONG":
+            stop = min(float(best["zone_low"]), float(best["prz_low"])) - buffer
+            risk = entry - stop
+            target = entry + 3.0 * risk if risk > 0 else entry
+        elif side == "SHORT":
+            stop = max(float(best["zone_high"]), float(best["prz_high"])) + buffer
+            risk = stop - entry
+            target = entry - 3.0 * risk if risk > 0 else entry
+        else:
+            stop = target = entry
+        if risk <= 0 or (side == "SHORT" and target <= 0):
+            trade_valid = False
+    else:
+        stop = target = entry
+        risk = 0.0
+        trade_valid = False
+
     return {
-        "symbol": str(row["name"]), "instrument_key": key, "side": side, "entry": entry,
-        "stop": stop, "target": target, "atr": atr, "score": min(score, 98),
-        "daily": daily_bias, "4h": thirty_bias, "1h": hourly_bias,
-        "15m": fifteen_bias, "5m": five_bias, "breakout": bool(breakout),
-        "lot_size": max(lot, 1), "expiry": str(row.get("expiry", "")),
-        "last_candle": str(last.name),
-        "structure_direction": structure.get("direction", "NEUTRAL"),
-        "smc_bos": structure.get("bos", "NONE"),
-        "liquidity_sweep": structure.get("liquidity_sweep", "NONE"),
-        "elliott_context": structure.get("elliott_context", "UNCLEAR"),
-        "harmonic_patterns": ", ".join(p.get("pattern", "") for p in structure.get("harmonic_patterns", [])) or "None",
-        "demand_zone": (f'{structure["nearest_demand"]["low"]:.2f}-{structure["nearest_demand"]["high"]:.2f}' if structure.get("nearest_demand") else "None"),
-        "supply_zone": (f'{structure["nearest_supply"]["low"]:.2f}-{structure["nearest_supply"]["high"]:.2f}' if structure.get("nearest_supply") else "None"),
-        "structure_score": int(structure.get("confluence_score", 0)),
+        "symbol": str(row["name"]), "instrument_key": key, "side": side,
+        "entry": entry, "stop": float(stop), "target": float(target), "atr": atr,
+        "score": score, "trade_valid": trade_valid,
+        "entry_status": structure.get("entry_status", "NO_CONFLUENCE"),
+        "pattern": best.get("pattern", "None") if best else "None",
+        "prz_low": float(best["prz_low"]) if best else np.nan,
+        "prz_high": float(best["prz_high"]) if best else np.nan,
+        "zone_type": best.get("zone_type", "None") if best else "None",
+        "zone_low": float(best["zone_low"]) if best else np.nan,
+        "zone_high": float(best["zone_high"]) if best else np.nan,
+        "zone_fresh": bool(best["zone_fresh"]) if best else False,
+        "prz_zone_overlap_pct": float(best["overlap_pct"]) if best else 0.0,
+        "distance_to_prz_pct": float(best["distance_pct"]) if best else np.nan,
+        "price_action_confirmed": bool(best["price_action_confirmed"]) if best else False,
+        "daily_bars": len(daily), "5m_bars": len(five),
+        "lot_size": max(int(row.get("lot_size") or 1), 1),
+        "expiry": str(row.get("expiry", "")),
+        "last_candle": str(five.index[-1]),
+        "strategy": "Harmonic PRZ + Supply/Demand",
+        "risk_reward": 3.0 if trade_valid else np.nan,
     }
 
 
