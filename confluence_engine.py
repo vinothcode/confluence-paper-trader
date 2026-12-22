@@ -64,6 +64,28 @@ def _harmonic_candidates(d, left=4, right=4, tolerance=0.06):
                           "D_index":q[-1][0],"prz_low":center-spread/2,"prz_high":center+spread/2,
                           "ratio_b":b_ratio,"ratio_c":c_ratio,"ratio_bc":bc_ext,
                           "ratio_d":d_ratio,"completion":D})
+    # 5-0: BC is 1.618–2.24 of AB; D PRZ combines the 50% BC retracement
+    # with the Reciprocal AB=CD completion. The actual D pivot must sit near that cluster.
+    for k in range(5,len(ps)+1):
+        q=ps[k-5:k]; types=[x[1] for x in q]
+        if types not in (["L","H","L","H","L"],["H","L","H","L","H"]): continue
+        X,A,B,C,D=[x[2] for x in q]
+        ab=abs(B-A); bc=abs(C-B)
+        if min(ab,bc)<=0: continue
+        ext=bc/ab
+        if not (1.618*(1-tolerance) <= ext <= 2.24*(1+tolerance)): continue
+        direction="BULLISH" if types[0]=="L" else "BEARISH"
+        # Halfway retracement of BC and reciprocal AB=CD project the completion.
+        d50=C-0.5*(C-B)
+        drec=C-ab if direction=="BULLISH" else C+ab
+        cluster_low=min(d50,drec); cluster_high=max(d50,drec)
+        allowance=max(abs(C)*0.002,ab*tolerance)
+        if D < cluster_low-allowance or D > cluster_high+allowance: continue
+        found.append({"pattern":"5-0","direction":direction,"X":X,"A":A,"B":B,"C":C,"D":D,
+                      "D_index":q[-1][0],"prz_low":cluster_low-allowance/2,
+                      "prz_high":cluster_high+allowance/2,"ratio_b":np.nan,
+                      "ratio_c":np.nan,"ratio_bc":ext,"ratio_d":abs(D-d50)/max(bc,1e-9),
+                      "completion":D})
     # AB=CD candidate as a separate structure, only if latest 4 pivots alternate.
     for k in range(4,len(ps)+1):
         q=ps[k-4:k]; types=[x[1] for x in q]
