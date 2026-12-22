@@ -1129,7 +1129,7 @@ elif page == "Analysis Lab":
                             conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,quantity,entry_price,mark_price,stop_loss,target,notes,trade_type,hedge_group,instrument_key,product_code)
                                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                 (now,symbol,"FUTURE",str(sig["side"]),"FUTURES",qty,float(sig["entry"]),float(sig["entry"]),
-                                 float(sig["stop"]),float(sig["target"]),f"Auto scanner paper | score={sig['score']:.0f} | MTF={sig['daily']}/{sig['4h']}/{sig['1h']}/{sig['15m']}/{sig['5m']}",
+                                 float(sig["stop"]),float(sig["target"]),f"Auto Harmonic PRZ paper | pattern={sig['pattern']} | PRZ={sig['prz_low']:.2f}-{sig['prz_high']:.2f} | zone={sig['zone_type']} | score={sig['score']:.0f} | RR=1:3",
                                  trade_type,group_id,str(sig["instrument_key"]),product))
                             conn.execute("INSERT INTO margin_reservations(group_id,trade_type,margin,created_at) VALUES(?,?,?,?)",
                                 (group_id,trade_type,required,now))
@@ -1153,8 +1153,8 @@ elif page == "Analysis Lab":
         st.caption("The Harmonic PRZ + supply-demand strategy is the sole scanner signal engine. Paper execution requires confirmed PRZ rejection and 1:3 risk/reward; no broker orders are sent.")
 
 elif page == "Auto Paper Trading":
-    st.subheader("Automated paper execution")
-    st.warning("PAPER ONLY — this module never sends orders to Upstox. The current repository does not yet contain the v3.5.9 signal engines, so signals must be entered here until those modules are added.")
+    st.subheader("Manual paper position management")
+    st.warning("PAPER ONLY — this page is for manually recording a paper position. The automatic Analysis Lab scanner now uses Harmonic PRZ + Supply/Demand; the former confluence scoring strategy has been removed.")
     st.caption("This page sizes and opens virtual positions from a validated signal, then checks stop-loss/target whenever you refresh a mark price.")
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -1162,7 +1162,7 @@ elif page == "Auto Paper Trading":
     with c2:
         max_position_pct = st.number_input("Maximum position value (%)", min_value=1.0, max_value=30.0, value=10.0, step=1.0)
     with c3:
-        min_score = st.number_input("Minimum confluence score", min_value=0.0, max_value=100.0, value=65.0, step=5.0)
+        min_score = st.number_input("Minimum PRZ score", min_value=0.0, max_value=100.0, value=65.0, step=5.0)
     st.markdown("#### Signal intake")
     with st.form("auto_signal_form", clear_on_submit=True):
         a, b, c = st.columns(3)
