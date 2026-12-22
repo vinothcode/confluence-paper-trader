@@ -189,7 +189,7 @@ def margin_allowed(trade_type, required):
 
 
 init_db()
-st.title("📊 Confluence Paper Trader")
+st.title("📊 Harmonic PRZ Paper Trader")
 st.caption("NSE F&O stocks and indices · Simulated execution only · No real broker orders")
 
 with st.sidebar:
@@ -1025,8 +1025,8 @@ elif page == "ML Learning Lab":
 
 
 elif page == "Analysis Lab":
-    st.subheader("Automatic NSE F&O Scanner")
-    st.caption("Universe: all current NSE F&O underlyings · Refresh: every 5 minutes · Execution: paper only")
+    st.subheader("NSE Harmonic PRZ + Supply-Demand Scanner")
+    st.caption("Strategy: Harmonic PRZ overlapping supply/demand · 5-minute rejection confirmation · Paper only")
     if not token_value():
         st.error("Configure UPSTOX_ACCESS_TOKEN in Streamlit Secrets before starting the scanner.")
         st.code('UPSTOX_ACCESS_TOKEN = "your_token_here"', language="toml")
@@ -1042,7 +1042,7 @@ elif page == "Analysis Lab":
         with c2:
             max_open = st.number_input("Maximum scanner positions", 1, 20, 5, 1, key="scanner_max_open")
         with c3:
-            min_score = st.number_input("Minimum confluence score", 50, 98, 74, 1, key="scanner_min_score")
+            min_score = st.number_input("Minimum PRZ-zone score", 50, 98, 74, 1, key="scanner_min_score")
         auto_paper = st.toggle("Automatically create qualifying paper trades", value=True, key="scanner_auto_paper")
         st.caption("Position size is calculated from virtual equity × risk percentage ÷ stop distance, rounded down to the instrument lot size. Upstox margin is checked before a paper position is recorded.")
         scan_key = "fno_scan_last_results"
@@ -1073,16 +1073,16 @@ elif page == "Analysis Lab":
         if not signals.empty:
             st.caption("Last scan: " + str(st.session_state.get("scanner_last_run")) + " · Universe size: " + str(st.session_state.get("fno_scan_total", len(signals))))
             st.metric("Valid market-data candidates", len(signals))
-            intraday = signals[signals["score"] >= min_score].sort_values("score", ascending=False).copy()
-            swing = signals[(signals["daily"] == signals["4h"]) & (signals["score"] >= min_score)].sort_values("score", ascending=False).copy()
-            tab1, tab2, tab3, tab4 = st.tabs(["Intraday candidates", "Swing candidates", "Options", "Rejected / diagnostics"])
-            columns = ["symbol","side","entry","stop","target","score","structure_direction","structure_score","smc_bos","liquidity_sweep","elliott_context","harmonic_patterns","demand_zone","supply_zone","daily","4h","1h","15m","5m","breakout"]
+            intraday = signals[(signals["score"] >= min_score) & signals["trade_valid"].fillna(False)].sort_values("score", ascending=False).copy()
+            watch = signals[~signals["trade_valid"].fillna(False)].sort_values("score", ascending=False).copy()
+            tab1, tab2, tab3, tab4 = st.tabs(["Confirmed PRZ entries", "PRZ watchlist", "Options", "Rejected / diagnostics"])
+            columns = ["symbol","side","pattern","entry_status","entry","stop","target","risk_reward","score","prz_low","prz_high","zone_type","zone_low","zone_high","zone_fresh","prz_zone_overlap_pct","distance_to_prz_pct","price_action_confirmed","trade_valid"]
             with tab1:
-                st.caption("Intraday candidates combine three-year cached daily supply/demand structure, SMC BOS/liquidity sweeps, harmonic and Elliott swing context with current 30m/1h/15m/5m confirmation.")
+                st.caption("Only completed harmonic PRZs overlapping matching supply/demand zones and confirmed by a 5-minute rejection candle qualify for paper execution.")
                 st.dataframe(intraday[[c for c in columns if c in intraday.columns]].head(30), use_container_width=True, hide_index=True)
             with tab2:
-                st.caption("Swing candidates require daily and 30m trend agreement. Three-year daily supply/demand and market-structure context is included; the current trigger still references the latest 5m aggregate, so treat it as a candidate rather than a completed swing strategy.")
-                st.dataframe(swing[[c for c in columns if c in swing.columns]].head(30), use_container_width=True, hide_index=True)
+                st.caption("PRZ watchlist contains unconfirmed candidates for monitoring only. These are not eligible for paper execution.")
+                st.dataframe(watch[[c for c in columns if c in watch.columns]].head(50), use_container_width=True, hide_index=True)
             with tab3:
                 st.warning("Options are not auto-selected or traded in this scanner release. The option-chain/Greeks feed and expiry/contract validation must be connected before the app can responsibly select CE/PE contracts. No option prices or Greeks are estimated.")
                 st.write("The scanner currently evaluates F&O underlying futures for directional candidates. Options signals remain disabled rather than using fabricated premiums, IV, OI or Greeks.")
@@ -1099,7 +1099,7 @@ elif page == "Analysis Lab":
                 rejected = []
                 risk_cash = equity * risk_pct / 100.0
                 existing_symbols = set(open_now["symbol"].astype(str)) if not open_now.empty else set()
-                candidates = pd.concat([intraday.assign(_type="Intraday"), swing.assign(_type="Swing")]).drop_duplicates("symbol").sort_values("score", ascending=False)
+                candidates = intraday.assign(_type="Intraday").drop_duplicates("symbol").sort_values("score", ascending=False)
                 for _, sig in candidates.iterrows():
                     if created >= int(max_open):
                         break
@@ -1147,10 +1147,10 @@ elif page == "Analysis Lab":
         st.markdown("#### Open scanner positions")
         scanner_open = load_positions("OPEN")
         if not scanner_open.empty:
-            scanner_open = scanner_open[scanner_open["notes"].fillna("").str.contains("Auto scanner paper", case=False)]
+            scanner_open = scanner_open[scanner_open["notes"].fillna("").str.contains("Auto Harmonic PRZ paper", case=False)]
             if not scanner_open.empty:
                 st.dataframe(scanner_open[["symbol","side","quantity","entry_price","mark_price","stop_loss","target","trade_type","created_at"]], use_container_width=True, hide_index=True)
-        st.caption("A five-minute Streamlit refresh is active only while this page is open in a live browser session. It is not an always-on server worker. Stop/target auto-exits require a live quote monitor, which is not yet enabled here.")
+        st.caption("The Harmonic PRZ + supply-demand strategy is the sole scanner signal engine. Paper execution requires confirmed PRZ rejection and 1:3 risk/reward; no broker orders are sent.")
 
 elif page == "Auto Paper Trading":
     st.subheader("Automated paper execution")
