@@ -10,6 +10,7 @@ import pandas as pd
 import numpy as np
 import requests
 import streamlit as st
+import yfinance as yf
 
 BASE = "https://api.upstox.com"
 
@@ -83,6 +84,63 @@ def candles(instrument_key: str, interval: str, intraday: bool = False):
     return frame.dropna(subset=["timestamp", "close"]).sort_values("timestamp").reset_index(drop=True)
 
 
+
+YF_INDEX_TICKERS = {
+    "NIFTY": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+    "FINNIFTY": "^CNXFINANCE",
+    "MIDCPNIFTY": "^NSEMDCP50",
+}
+
+
+def yahoo_symbol(symbol: str) -> str:
+    """Map NSE cash symbols to Yahoo Finance tickers."""
+    value = str(symbol).strip().upper().replace("&", "")
+    if value in YF_INDEX_TICKERS:
+        return YF_INDEX_TICKERS[value]
+    return value if value.startswith("^") else f"{value}.NS"
+
+
+def _clean_yahoo(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+    if isinstance(frame.columns, pd.MultiIndex):
+        frame.columns = frame.columns.get_level_values(0)
+    frame = frame.rename(columns={c: str(c).lower() for c in frame.columns})
+    wanted = [c for c in ["open", "high", "low", "close", "volume"] if c in frame.columns]
+    frame = frame[wanted].copy()
+    frame.index = pd.to_datetime(frame.index, errors="coerce")
+    if frame.index.tz is None:
+        frame.index = frame.index.tz_localize("Asia/Kolkata")
+    else:
+        frame.index = frame.index.tz_convert("Asia/Kolkata")
+    for col in wanted:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    return frame.dropna(subset=["open", "high", "low", "close"]).sort_index()
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def yfinance_timeframes(symbol: str):
+    """Fetch 1D and 1H from Yahoo; derive exchange-session-aligned 4H bars from 1H."""
+    ticker = yahoo_symbol(symbol)
+    daily_raw = yf.Ticker(ticker).history(period="5y", interval="1d",
+        auto_adjust=False, actions=False, repair=True)
+    hourly_raw = yf.Ticker(ticker).history(period="730d", interval="1h",
+        auto_adjust=False, actions=False, repair=True)
+    daily = _clean_yahoo(daily_raw)
+    hourly = _clean_yahoo(hourly_raw)
+    if hourly.empty:
+        four_hour = hourly.copy()
+    else:
+        four_hour = hourly.resample("4h", origin="start_day", offset="9h15min",
+            label="left", closed="left").agg({
+                "open": "first", "high": "max", "low": "min",
+                "close": "last", "volume": "sum"
+            }).dropna(subset=["open", "high", "low", "close"])
+        # Keep only bars beginning during the NSE regular session.
+        four_hour = four_hour.between_time("09:15", "15:30")
+    return daily, four_hour, hourly
+
 def ema(series, period):
     return series.ewm(span=period, adjust=False).mean()
 
@@ -93,11 +151,13 @@ def analyse_instrument(row):
     from history_store import load_history
     from confluence_engine import analyse_confluence
 
-    daily = load_history(key, "1day", years=3, refresh=True)
-    thirty = candles(key, "30minute")
+    # Yahoo Finance supplies the three requested structural timeframes.
+    # 4H is resampled from Yahoo's 1H bars because Yahoo does not provide a
+    # dependable native 4H interval for NSE symbols.
+    daily, four_hour, hourly = yfinance_timeframes(str(row["name"]))
     one = candles(key, "1minute", intraday=True)
-    if min(len(daily), len(thirty), len(one)) < 100:
-        raise ValueError("Insufficient daily, 30-minute or current-session 1-minute candles.")
+    if min(len(daily), len(four_hour), len(hourly), len(one)) < 100:
+        raise ValueError("Insufficient Yahoo daily/4H/1H history or Upstox current-session 1-minute data.")
 
     five = one.set_index("timestamp").resample("5min").agg(
         {"open":"first","high":"max","low":"min","close":"last","volume":"sum"}
@@ -155,7 +215,8 @@ def analyse_instrument(row):
         "prz_zone_overlap_pct": float(best["overlap_pct"]) if best else 0.0,
         "distance_to_prz_pct": float(best["distance_pct"]) if best else np.nan,
         "price_action_confirmed": bool(best["price_action_confirmed"]) if best else False,
-        "daily_bars": len(daily), "5m_bars": len(five),
+        "daily_bars": len(daily), "4h_bars": len(four_hour), "1h_bars": len(hourly), "5m_bars": len(five),
+        "daily_last": str(daily.index[-1]), "4h_last": str(four_hour.index[-1]), "1h_last": str(hourly.index[-1]),
         "lot_size": max(int(row.get("lot_size") or 1), 1),
         "expiry": str(row.get("expiry", "")),
         "last_candle": str(five.index[-1]),
