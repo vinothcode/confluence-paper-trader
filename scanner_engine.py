@@ -95,7 +95,7 @@ YF_INDEX_TICKERS = {
 
 def yahoo_symbol(symbol: str) -> str:
     """Map NSE cash symbols to Yahoo Finance tickers."""
-    value = str(symbol).strip().upper().replace("&", "")
+    value = str(symbol).strip().upper()
     if value in YF_INDEX_TICKERS:
         return YF_INDEX_TICKERS[value]
     return value if value.startswith("^") else f"{value}.NS"
