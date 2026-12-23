@@ -1,4 +1,4 @@
-# Harmonic PRZ Paper Trader
+# Supply/Demand Paper Trader
 
 A Streamlit-based **paper trading** workspace for NSE F&O stocks and indices. It keeps simulated orders and positions in a local SQLite database. It does not place broker orders.
 
@@ -17,7 +17,7 @@ A Streamlit-based **paper trading** workspace for NSE F&O stocks and indices. It
 - Displays required margin and final margin after Upstox basket benefit
 - Editable virtual margin pools for Intraday, Swing and Option Hedging, plus a separate maximum margin cap per trade
 - Blocks new paper entries when Upstox margin exceeds the remaining strategy allocation or per-trade cap
-- **Auto Paper Trading page** with signal validation, Harmonic PRZ score threshold, risk-based quantity sizing, maximum position-value cap and duplicate-open-position prevention
+- **Auto Paper Trading page** with signal validation, Supply/Demand overlap-strength threshold, risk-based quantity sizing, maximum position-value cap and duplicate-open-position prevention
 - Simulated stop-loss/target exit checks when a new reference price is submitted
 
 ## Important integration status
@@ -67,23 +67,21 @@ The classifier reports a robust median-probability ensemble and out-of-sample me
 When **Automatically retrain when a new bar arrives** is enabled, the page checks for new daily or 30-minute candles every five minutes while it remains open. On a new bar, models are retrained using the expanded historical dataset and a run summary is saved to SQLite. This is repeated batch retraining, not online/streaming learning. It does not guarantee better precision: monitor later out-of-sample performance and account for transaction costs, slippage and regime changes. No ML forecast directly places an order.
 
 
-## Harmonic PRZ + supply/demand strategy (replacement)
+## Multi-timeframe Supply/Demand overlap strategy
 
-The former SMC / Elliott / indicator-confluence scoring engine has been replaced as the primary signal generator by a dedicated Harmonic PRZ + Supply/Demand strategy in `confluence_engine.py` (the module filename is retained for compatibility with existing imports).
+The active Analysis Lab scanner and automatic paper-entry selector use only the Supply/Demand engine in `supply_demand_engine.py`. Harmonic patterns, PRZ calculations, EMA alignment, SMC/BOS, liquidity sweeps and Elliott Wave are not part of this signal path.
 
-- Harmonic patterns: Gartley, Bat, Alternate Bat, Butterfly, Crab, Deep Crab, 5-0 and AB=CD. Reciprocal AB=CD is used as part of 5-0 completion projection.
-- PRZ construction: XA retracement/extension, BC projection and AB=CD completion cluster.
-- Supply/demand: base-to-impulse zones, zone freshness, impulse strength and overlap.
-- Entry confirmation: latest 5-minute candle must intersect the PRZ and reject in the expected direction.
-- Risk: stop beyond the farther PRZ/zone boundary with an ATR/price buffer; target is fixed at 3R.
-- Scanner output distinguishes confirmed entries from watchlist setups. Only confirmed entries passing the minimum PRZ score are eligible for automatic paper positions.
-- Old SMC BOS, liquidity-sweep, Elliott-sequence and EMA-alignment confluence scores are no longer used to choose direction.
+- Daily: detect major supply and demand zones using base-to-impulse price action.
+- 4H: detect intermediate zones and retain only price bands that overlap a same-side Daily zone.
+- 1H: use the latest completed hourly candle for rejection confirmation inside the Daily/4H overlap. An unfinished hourly candle is not used.
+- BUY: Daily demand overlaps 4H demand, followed by bullish 1H rejection.
+- SELL: Daily supply overlaps 4H supply, followed by bearish 1H rejection.
+- Stop: beyond the outer edge of the overlap plus a buffer based on Daily ATR.
+- Target: fixed at 3R. No entry is marked confirmed without a valid 1H rejection and positive risk distance.
+- No Daily/4H overlap means no setup; overlap without 1H rejection remains WATCH only.
 
-The current Analysis Lab still scans the repository's existing NSE F&O futures-underlying universe. Extending the universe to all NSE cash equities is a separate universe/data integration task. The current implementation is a research prototype: pattern tolerance, pivot confirmation delay, zone rules and entry confirmation need chart review and out-of-sample testing. It does not guarantee reversals.
+Yahoo Finance supplies 5-year Daily and up to 730-day 1H history; 4H candles are resampled locally from 1H data. Actual Yahoo intraday availability can vary. The current scanner universe is still NSE F&O futures underlyings, not the full NSE cash-equity universe. Scanner refresh is browser-session dependent and the scanner-created trades are paper only.
 
-### Historical data policy
-Yahoo Finance is now the source for the scanner's structural timeframes: daily OHLCV (requested over five years), 1-hour OHLCV (Yahoo's intraday retention is limited, requested over 730 days), and 4-hour OHLCV resampled from the 1-hour bars. Yahoo Finance does not provide a dependable native 4-hour interval for this workflow, so 4-hour candles are built locally using an NSE-session-aligned 09:15 IST anchor. Current-session 1-minute data remains sourced from Upstox and is aggregated into 5-minute candles for PRZ rejection confirmation.
+### Validation status and remaining work
 
-The cache is local SQLite. On Streamlit hosting with ephemeral storage it may be lost on restart/redeploy; use persistent disk or managed database storage for durable history. Initial history download can take several API requests per instrument. Upstox V3 imposes timeframe-specific retrieval windows, so intraday history must be fetched in smaller chunks if enabled.
-
-**Signal limitations:** zone identification, BOS, sweeps, harmonic ratios and Elliott context are algorithmic approximations. They need chart-by-chart validation and backtesting before being used for trade decisions. The scanner's current swing entry trigger still references the latest 5-minute aggregate; it is not yet a fully separate swing execution model. Option hedging remains manually constructed and does not yet consume the confluence engine to select option legs or coordinate basket exits.
+These changes have been committed to the `harmonic-prz-replacement` branch. The app has not been executed in a live Streamlit environment in this session, so runtime, data-provider and strategy-output validation remain outstanding. The Historical Backtest page still uses its older 30-minute EMA/breakout baseline and must be migrated separately before its results can be considered tests of the Supply/Demand strategy. ML Learning Lab is a separate research feature and does not drive scanner entries.
