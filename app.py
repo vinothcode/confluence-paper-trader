@@ -455,11 +455,8 @@ elif page == "Paper Trade":
                     st.warning("No valid setups were found. Check scanner diagnostics in Analysis Lab.")
                 else:
                     eligible = scan_df.copy()
-                    if trade_type == "Swing":
-                        eligible = eligible[(eligible["daily"] == eligible["4h"]) & (eligible["score"] >= 65)]
-                    else:
-                        eligible = eligible[eligible["score"] >= 65]
-                    eligible = eligible.sort_values(["score","structure_score"], ascending=False)
+                    eligible = eligible[(eligible["score"] >= 65) & eligible["trade_valid"].fillna(False)]
+                    eligible = eligible.sort_values(["score","zone_overlap_strength"], ascending=False)
                     opened = set(load_positions("OPEN")["symbol"].astype(str)) if not load_positions("OPEN").empty else set()
                     eligible = eligible[~eligible["symbol"].astype(str).isin(opened)]
                     if eligible.empty:
@@ -478,11 +475,8 @@ elif page == "Paper Trade":
                         st.session_state["paper_asset_type"] = "FUTURE"
                         st.session_state["paper_instrument"] = "FUTURES"
                         st.session_state["paper_notes"] = (
-                            f"Auto-selected {trade_type} | score={float(pick['score']):.0f} | "
-                            f"structure={pick.get('structure_direction','NEUTRAL')} | "
-                            f"BOS={pick.get('smc_bos','NONE')} | sweep={pick.get('liquidity_sweep','NONE')} | "
-                            f"Elliott={pick.get('elliott_context','UNCLEAR')} | "
-                            f"Harmonics={pick.get('harmonic_patterns','None')}"
+                            f"Auto-selected {trade_type} | Daily/4H supply-demand overlap | "
+                            f"strength={float(pick['score']):.0f} | completed 1H rejection | RR=1:3"
                         )
                         st.session_state["paper_auto_pick_summary"] = {
                             "symbol": str(pick["symbol"]), "side": str(pick["side"]),
@@ -1073,7 +1067,7 @@ elif page == "Analysis Lab":
 
 elif page == "Auto Paper Trading":
     st.subheader("Manual paper position management")
-    st.warning("PAPER ONLY — this page is for manually recording a paper position. The automatic Analysis Lab scanner now uses Harmonic PRZ + Supply/Demand; the former confluence scoring strategy has been removed.")
+    st.warning("PAPER ONLY — this page is for manually recording a paper position. The automatic Analysis Lab scanner now uses Daily/4H Supply-Demand overlap with completed 1H rejection confirmation.")
     st.caption("This page sizes and opens virtual positions from a validated signal, then checks stop-loss/target whenever you refresh a mark price.")
     c1, c2, c3 = st.columns(3)
     with c1:
@@ -1081,7 +1075,7 @@ elif page == "Auto Paper Trading":
     with c2:
         max_position_pct = st.number_input("Maximum position value (%)", min_value=1.0, max_value=30.0, value=10.0, step=1.0)
     with c3:
-        min_score = st.number_input("Minimum PRZ score", min_value=0.0, max_value=100.0, value=65.0, step=5.0)
+        min_score = st.number_input("Minimum overlap strength", min_value=0.0, max_value=100.0, value=65.0, step=5.0)
     st.markdown("#### Signal intake")
     with st.form("auto_signal_form", clear_on_submit=True):
         a, b, c = st.columns(3)
