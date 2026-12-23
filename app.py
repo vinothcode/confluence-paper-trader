@@ -189,7 +189,7 @@ def margin_allowed(trade_type, required):
 
 
 init_db()
-st.title("📊 Harmonic PRZ Paper Trader")
+st.title("📊 Supply/Demand Paper Trader")
 st.caption("NSE F&O stocks and indices · Simulated execution only · No real broker orders")
 
 with st.sidebar:
@@ -498,52 +498,7 @@ elif page == "Paper Trade":
     if picked:
         info_col.success(f"Selected: {picked['symbol']} · {picked['side']} · Score {picked['score']:.0f}/98 · Entry {picked['entry']:.2f} · SL {picked['stop']:.2f} · Target {picked['target']:.2f}")
         st.caption(f"Demand zone: {picked['demand']} · Supply zone: {picked['supply']} · Structure score: {picked['structure_score']}/100")
-    with st.expander("Pre-trade confluence analysis (shared by all three modules)", expanded=True):
-        st.caption("Enter the equity/index underlying. The analysis uses the cached three-year daily history and refreshes missing candles from Upstox V3.")
-        ca, cb = st.columns([3,1])
-        confluence_symbol = ca.text_input("Underlying symbol for confluence check",placeholder="RELIANCE / NIFTY / BANKNIFTY",key="paper_confluence_symbol").strip().upper()
-        run_confluence = cb.button("Analyse setup",type="primary",use_container_width=True)
-        if run_confluence:
-            try:
-                from history_store import load_history
-                from confluence_engine import analyse_confluence
-                im = instrument_master()
-                candidates = im[
-                    (im["segment"].astype(str).isin(["NSE_EQ","NSE_INDEX"])) &
-                    (im["instrument_type"].astype(str).str.upper().isin(["EQ","INDEX"])) &
-                    (im["trading_symbol"].astype(str).str.upper()==confluence_symbol)
-                ]
-                if candidates.empty:
-                    st.error("Symbol not found in the NSE equity/index instrument master.")
-                else:
-                    ikey=str(candidates.iloc[0]["instrument_key"])
-                    with st.spinner("Loading and analysing three-year daily history..."):
-                        hist=load_history(ikey,"1day",years=3,refresh=True)
-                        cv=analyse_confluence(hist)
-                    if "error" in cv:
-                        st.warning(cv["error"])
-                    else:
-                        st.session_state["paper_confluence_result"]={"symbol":confluence_symbol,"analysis":cv}
-            except Exception as exc:
-                st.error("Confluence analysis failed: "+str(exc))
-        cv_state=st.session_state.get("paper_confluence_result")
-        if cv_state:
-            cv=cv_state["analysis"]
-            st.markdown("**Latest analysis: "+cv_state["symbol"]+"**")
-            q1,q2,q3,q4=st.columns(4)
-            q1.metric("Structure direction",cv["direction"])
-            q2.metric("Confluence score",str(cv["confluence_score"])+"/100")
-            q3.metric("BOS",cv["bos"])
-            q4.metric("Liquidity sweep",cv["liquidity_sweep"])
-            q5,q6,q7=st.columns(3)
-            q5.metric("Elliott context",cv["elliott_context"])
-            q6.metric("Harmonic patterns",", ".join(p["pattern"] for p in cv["harmonic_patterns"]) or "None")
-            q7.metric("ATR (daily)",fmt_money(cv["atr"]))
-            if cv["nearest_demand"]:
-                st.info("Nearest demand: "+f'{cv["nearest_demand"]["low"]:.2f} – {cv["nearest_demand"]["high"]:.2f}'+(" · Fresh" if cv["nearest_demand"]["fresh"] else " · Retested"))
-            if cv["nearest_supply"]:
-                st.warning("Nearest supply: "+f'{cv["nearest_supply"]["low"]:.2f} – {cv["nearest_supply"]["high"]:.2f}'+(" · Fresh" if cv["nearest_supply"]["fresh"] else " · Retested"))
-            st.caption(cv["note"])
+    st.info("The Analysis Lab now provides Daily/4H supply-demand overlap and completed 1H rejection analysis. Manual paper entry is available below.")
     if trade_type in ("Intraday", "Swing"):
         with st.form("paper_order", clear_on_submit=True):
             a,b,c=st.columns(3)
@@ -1025,132 +980,96 @@ elif page == "ML Learning Lab":
 
 
 elif page == "Analysis Lab":
-    st.subheader("NSE Harmonic PRZ + Supply-Demand Scanner")
-    st.caption("Strategy: Harmonic PRZ overlapping supply/demand · 5-minute rejection confirmation · Paper only")
+    st.subheader("NSE Multi-timeframe Supply/Demand Scanner")
+    st.caption("Daily + 4H supply/demand overlap · completed 1H rejection confirmation · minimum 1:3 risk/reward · paper only")
     if not token_value():
         st.error("Configure UPSTOX_ACCESS_TOKEN in Streamlit Secrets before starting the scanner.")
-        st.code('UPSTOX_ACCESS_TOKEN = "your_token_here"', language="toml")
+        st.code('UPSTOX_ACCESS_TOKEN = "your_token_here"',language="toml")
     else:
         if AUTO_REFRESH_AVAILABLE:
-            st_autorefresh(interval=300000, key="fno_scanner_refresh")
-            st.info("Opening this page starts a fresh scan. The page refreshes every five minutes while it remains open.")
-        else:
-            st.warning("The auto-refresh package has not loaded. The scanner will still run when opened or when you click Run full scan now. Restart/redeploy the app to install streamlit-autorefresh from requirements.txt.")
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            risk_pct = st.number_input("Risk per trade (%)", 0.1, 2.0, 0.5, 0.1, key="scanner_risk")
-        with c2:
-            max_open = st.number_input("Maximum scanner positions", 1, 20, 5, 1, key="scanner_max_open")
-        with c3:
-            min_score = st.number_input("Minimum PRZ-zone score", 50, 98, 74, 1, key="scanner_min_score")
-        auto_paper = st.toggle("Automatically create qualifying paper trades", value=True, key="scanner_auto_paper")
-        st.caption("Position size is calculated from virtual equity × risk percentage ÷ stop distance, rounded down to the instrument lot size. Upstox margin is checked before a paper position is recorded.")
-        scan_key = "fno_scan_last_results"
-        last_run = st.session_state.get("scanner_last_run")
-        elapsed = 10**9 if not last_run else (datetime.now(timezone.utc) - datetime.fromisoformat(last_run)).total_seconds()
-        should_scan = scan_key not in st.session_state or elapsed >= 300
-        if st.button("Run full scan now", type="primary", use_container_width=True):
-            should_scan = True
+            st_autorefresh(interval=300000,key="sd_scanner_refresh")
+            st.info("The scan refreshes every five minutes while this page remains open.")
+        c1,c2,c3=st.columns(3)
+        risk_pct=c1.number_input("Risk per trade (%)",0.1,2.0,0.5,0.1,key="scanner_risk")
+        max_open=c2.number_input("Maximum scanner positions",1,20,5,1,key="scanner_max_open")
+        min_score=c3.number_input("Minimum overlap strength",40,98,65,1,key="scanner_min_score")
+        auto_paper=st.toggle("Automatically create qualifying paper trades",value=False,key="scanner_auto_paper")
+        st.caption("Only Daily and 4H zones that overlap are considered. A completed 1H rejection candle is mandatory. Stop-loss is beyond the overlap boundary plus an ATR buffer; target is fixed at 3R.")
+        scan_key="sd_scan_last_results"
+        last_run=st.session_state.get("sd_scanner_last_run")
+        elapsed=10**9 if not last_run else (datetime.now(timezone.utc)-datetime.fromisoformat(last_run)).total_seconds()
+        should_scan=scan_key not in st.session_state or elapsed>=300
+        if st.button("Run full scan now",type="primary",use_container_width=True,key="sd_run_scan"): should_scan=True
         if should_scan:
-            progress = st.progress(0.0, text="Loading Upstox instrument master and scanning all F&O underlyings...")
-            status = st.empty()
+            progress=st.progress(0.0,text="Scanning NSE F&O underlyings with Yahoo Finance Daily/4H/1H data...")
+            status=st.empty()
             try:
-                signals, errors, universe_count = scan_universe(
-                    lambda fraction, done, total: (progress.progress(fraction, text=f"Analysing {done:,} of {total:,} instruments..."), status.caption(f"Processed {done:,}/{total:,}"))
-                )
-                st.session_state[scan_key] = signals
-                st.session_state["fno_scan_errors"] = errors
-                st.session_state["fno_scan_total"] = universe_count
-                st.session_state["scanner_last_run"] = datetime.now(timezone.utc).isoformat()
-                progress.empty()
-                status.empty()
+                signals,errors,total=scan_universe(lambda frac,done,count:(progress.progress(frac,text=f"Analysing {done:,}/{count:,}"),status.caption(f"Processed {done:,}/{count:,}")))
+                st.session_state[scan_key]=signals
+                st.session_state["sd_scan_errors"]=errors
+                st.session_state["sd_scan_total"]=total
+                st.session_state["sd_scanner_last_run"]=datetime.now(timezone.utc).isoformat()
             except Exception as exc:
-                progress.empty()
-                st.error("Scanner could not complete: " + str(exc))
-                signals = pd.DataFrame()
-        signals = st.session_state.get(scan_key, pd.DataFrame())
-        errors = st.session_state.get("fno_scan_errors", pd.DataFrame())
+                st.error("Scanner could not complete: "+str(exc))
+                signals=pd.DataFrame()
+            progress.empty(); status.empty()
+        signals=st.session_state.get(scan_key,pd.DataFrame())
+        errors=st.session_state.get("sd_scan_errors",pd.DataFrame())
         if not signals.empty:
-            st.caption("Last scan: " + str(st.session_state.get("scanner_last_run")) + " · Universe size: " + str(st.session_state.get("fno_scan_total", len(signals))))
-            st.metric("Valid market-data candidates", len(signals))
-            intraday = signals[(signals["score"] >= min_score) & signals["trade_valid"].fillna(False)].sort_values("score", ascending=False).copy()
-            watch = signals[~signals["trade_valid"].fillna(False)].sort_values("score", ascending=False).copy()
-            tab1, tab2, tab3, tab4 = st.tabs(["Confirmed PRZ entries", "PRZ watchlist", "Options", "Rejected / diagnostics"])
-            columns = ["symbol","side","pattern","entry_status","entry","stop","target","risk_reward","score","prz_low","prz_high","zone_type","zone_low","zone_high","zone_fresh","prz_zone_overlap_pct","distance_to_prz_pct","price_action_confirmed","trade_valid"]
-            with tab1:
-                st.caption("Only completed harmonic PRZs overlapping matching supply/demand zones and confirmed by a 5-minute rejection candle qualify for paper execution.")
-                st.dataframe(intraday[[c for c in columns if c in intraday.columns]].head(30), use_container_width=True, hide_index=True)
-            with tab2:
-                st.caption("PRZ watchlist contains unconfirmed candidates for monitoring only. These are not eligible for paper execution.")
-                st.dataframe(watch[[c for c in columns if c in watch.columns]].head(50), use_container_width=True, hide_index=True)
-            with tab3:
-                st.warning("Options are not auto-selected or traded in this scanner release. The option-chain/Greeks feed and expiry/contract validation must be connected before the app can responsibly select CE/PE contracts. No option prices or Greeks are estimated.")
-                st.write("The scanner currently evaluates F&O underlying futures for directional candidates. Options signals remain disabled rather than using fabricated premiums, IV, OI or Greeks.")
-            with tab4:
-                st.write("Candidates rejected because required candle history or ATR was unavailable.")
-                if errors.empty:
-                    st.success("No scanner data errors reported.")
-                else:
-                    st.dataframe(errors, use_container_width=True, hide_index=True)
+            st.caption("Last scan: "+str(st.session_state.get("sd_scanner_last_run"))+" · Universe: "+str(st.session_state.get("sd_scan_total",len(signals))))
+            confirmed=signals[(signals["score"]>=min_score)&signals["trade_valid"].fillna(False)].sort_values("score",ascending=False)
+            watch=signals[~signals["trade_valid"].fillna(False)].sort_values("score",ascending=False)
+            k1,k2,k3=st.columns(3)
+            k1.metric("Confirmed 1H entries",len(confirmed)); k2.metric("Overlap watchlist",len(watch)); k3.metric("Instruments scanned",int(st.session_state.get("sd_scan_total",len(signals))))
+            cols=["symbol","side","entry_status","entry","stop","target","risk_reward","score","zone_type","zone_low","zone_high","zone_fresh","zone_overlap_strength","distance_to_zone_pct","price_action_confirmed","trade_valid"]
+            t1,t2,t3=st.tabs(["Confirmed entries","Overlap watchlist","Diagnostics"])
+            with t1: st.dataframe(confirmed[[c for c in cols if c in confirmed.columns]].head(50),use_container_width=True,hide_index=True)
+            with t2:
+                st.caption("Daily/4H overlap exists, but completed 1H rejection is pending. Watch only.")
+                st.dataframe(watch[[c for c in cols if c in watch.columns]].head(100),use_container_width=True,hide_index=True)
+            with t3:
+                if errors.empty: st.success("No scanner data errors.")
+                else: st.dataframe(errors,use_container_width=True,hide_index=True)
             if auto_paper:
                 st.markdown("#### Risk-sized paper execution")
-                open_now = load_positions("OPEN")
-                created = 0
-                rejected = []
-                risk_cash = equity * risk_pct / 100.0
-                existing_symbols = set(open_now["symbol"].astype(str)) if not open_now.empty else set()
-                candidates = intraday.assign(_type="Intraday").drop_duplicates("symbol").sort_values("score", ascending=False)
-                for _, sig in candidates.iterrows():
-                    if created >= int(max_open):
-                        break
-                    symbol = str(sig["symbol"])
-                    if symbol in existing_symbols:
-                        continue
-                    lot = max(1, int(sig["lot_size"]))
-                    risk_per_unit = abs(float(sig["entry"]) - float(sig["stop"]))
-                    qty_units = int(risk_cash / risk_per_unit) if risk_per_unit > 0 else 0
-                    qty = (qty_units // lot) * lot
-                    if qty < lot:
-                        rejected.append({"symbol":symbol,"reason":"Risk budget is below one lot."})
-                        continue
-                    trade_type = str(sig["_type"])
-                    product = "I" if trade_type == "Intraday" else "D"
+                open_now=load_positions("OPEN")
+                existing=set(open_now["symbol"].astype(str)) if not open_now.empty else set()
+                risk_cash=equity*risk_pct/100.0
+                created=0; rejected=[]
+                for _,sig in confirmed.iterrows():
+                    if created>=int(max_open): break
+                    symbol=str(sig["symbol"])
+                    if symbol in existing: continue
+                    lot=max(1,int(sig["lot_size"]))
+                    per_unit=abs(float(sig["entry"])-float(sig["stop"]))
+                    units=int(risk_cash/per_unit) if per_unit>0 else 0
+                    qty=(units//lot)*lot
+                    if qty<lot:
+                        rejected.append({"symbol":symbol,"reason":"Risk budget below one lot."}); continue
                     try:
-                        margin_result = upstox_margin([{"instrument_key":str(sig["instrument_key"]),"quantity":qty,
-                            "transaction_type":"BUY" if sig["side"]=="LONG" else "SELL","product":product,"price":float(sig["entry"])}])
-                        required = float(margin_result["final_margin"])
-                        allowed, alloc, used, remaining, cap = margin_allowed(trade_type, required)
+                        product="I"
+                        mr=upstox_margin([{"instrument_key":str(sig["instrument_key"]),"quantity":qty,"transaction_type":"BUY" if sig["side"]=="LONG" else "SELL","product":product,"price":float(sig["entry"])}])
+                        required=float(mr["final_margin"])
+                        allowed,alloc,used,remaining,cap=margin_allowed("Intraday",required)
                         if not allowed:
-                            rejected.append({"symbol":symbol,"reason":f"Margin {fmt_money(required)} exceeds allocation/cap."})
-                            continue
-                        group_id = uuid4().hex[:12]
-                        now = datetime.now(timezone.utc).isoformat()
+                            rejected.append({"symbol":symbol,"reason":"Margin exceeds configured allocation."}); continue
+                        gid=uuid4().hex[:12]; now=datetime.now(timezone.utc).isoformat()
                         with db() as conn:
                             conn.execute("""INSERT INTO positions(created_at,symbol,asset_type,side,instrument,quantity,entry_price,mark_price,stop_loss,target,notes,trade_type,hedge_group,instrument_key,product_code)
-                                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                                (now,symbol,"FUTURE",str(sig["side"]),"FUTURES",qty,float(sig["entry"]),float(sig["entry"]),
-                                 float(sig["stop"]),float(sig["target"]),f"Auto Harmonic PRZ paper | pattern={sig['pattern']} | PRZ={sig['prz_low']:.2f}-{sig['prz_high']:.2f} | zone={sig['zone_type']} | score={sig['score']:.0f} | RR=1:3",
-                                 trade_type,group_id,str(sig["instrument_key"]),product))
-                            conn.execute("INSERT INTO margin_reservations(group_id,trade_type,margin,created_at) VALUES(?,?,?,?)",
-                                (group_id,trade_type,required,now))
-                        existing_symbols.add(symbol)
-                        created += 1
-                    except Exception as exc:
-                        rejected.append({"symbol":symbol,"reason":str(exc)[:220]})
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",(now,symbol,"FUTURE",str(sig["side"]),"FUTURES",qty,float(sig["entry"]),float(sig["entry"]),float(sig["stop"]),float(sig["target"]),f"Auto Supply/Demand overlap paper | zone={sig['zone_type']} | strength={sig['score']:.0f} | RR=1:3","Intraday",gid,str(sig["instrument_key"]),product))
+                            conn.execute("INSERT INTO margin_reservations(group_id,trade_type,margin,created_at) VALUES(?,?,?,?)",(gid,"Intraday",required,now))
+                        existing.add(symbol); created+=1
+                    except Exception as exc: rejected.append({"symbol":symbol,"reason":str(exc)[:220]})
                 st.success(f"Created {created} paper position(s). No broker orders were sent.")
-                if rejected:
-                    st.dataframe(pd.DataFrame(rejected), use_container_width=True, hide_index=True)
-                if created:
-                    st.rerun()
-        else:
-            st.info("No completed scan results yet. Run the scanner to retrieve current market data.")
+                if rejected: st.dataframe(pd.DataFrame(rejected),use_container_width=True,hide_index=True)
+                if created: st.rerun()
+        else: st.info("No scan results yet. Run the scanner to retrieve market data.")
         st.markdown("#### Open scanner positions")
-        scanner_open = load_positions("OPEN")
-        if not scanner_open.empty:
-            scanner_open = scanner_open[scanner_open["notes"].fillna("").str.contains("Auto Harmonic PRZ paper", case=False)]
-            if not scanner_open.empty:
-                st.dataframe(scanner_open[["symbol","side","quantity","entry_price","mark_price","stop_loss","target","trade_type","created_at"]], use_container_width=True, hide_index=True)
-        st.caption("The Harmonic PRZ + supply-demand strategy is the sole scanner signal engine. Paper execution requires confirmed PRZ rejection and 1:3 risk/reward; no broker orders are sent.")
+        active=load_positions("OPEN")
+        if not active.empty:
+            active=active[active["notes"].fillna("").str.contains("Auto Supply/Demand overlap",case=False)]
+            if not active.empty: st.dataframe(active[["symbol","side","quantity","entry_price","mark_price","stop_loss","target","trade_type","created_at"]],use_container_width=True,hide_index=True)
+        st.caption("No harmonic patterns, PRZ calculations, EMA/SMC/Elliott filters, or 5-minute/1-minute candles are used.")
 
 elif page == "Auto Paper Trading":
     st.subheader("Manual paper position management")
